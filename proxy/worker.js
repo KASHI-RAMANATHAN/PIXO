@@ -1,18 +1,15 @@
 /**
- * DeskPet Zero-Dependency Cloudflare Worker Proxy
+ * Pixo Zero-Dependency Cloudflare Worker Proxy
  *
- * Environment Secrets (set via `wrangler secret put <NAME>`):
- *   - GEMINI_API_KEY             (required for Google Gemini requests)
- *   - OPENROUTER_API_KEY         (optional; used for openrouter/free 429 fallback)
- *   - DODO_PAYMENTS_API_KEY      (required for live /student/verify-otp & /dodo/checkout sessions)
- *   - DODO_PRO_PRODUCT_ID        (Dodo product ID for Pro Monthly Pass)
+ * Environment Secrets (set in Cloudflare Workers -> Settings -> Variables & Secrets):
+ *   - GEMINI_API_KEY               (required for Google Gemini requests)
+ *   - OPENROUTER_API_KEY           (optional; used for openrouter/free 429 fallback)
+ *   - DODO_PAYMENTS_API_KEY        (required for live /student/verify-otp & /dodo/checkout sessions)
+ *   - DODO_PRO_PRODUCT_ID          (Dodo product ID for Pro Monthly Pass)
  *   - DODO_PRO_LIFETIME_PRODUCT_ID (optional Dodo product ID for Pro Lifetime Pass)
- *   - RESEND_API_KEY             (optional; sends real 6-digit student verification emails)
- *   - RESEND_FROM_EMAIL          (optional sender, e.g. "DeskPet <verify@yourdomain.com>")
- *
- * Optional Environment Vars (`wrangler.toml` [vars]):
- *   - ALLOWED_ORIGINS            (comma-separated origins, defaults to "*" without credentials)
- *   - FREE_RATE_LIMIT            (requests per 10-minute window per IP, defaults to "20")
+ *   - DODO_WEBHOOK_SECRET          (optional; whsec_... secret from Dodo Webhooks for signature verification)
+ *   - RESEND_API_KEY               (optional; sends real 6-digit student verification emails)
+ *   - RESEND_FROM_EMAIL            (optional sender, e.g. "Pixo <onboarding@resend.dev>")
  */
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -29,51 +26,18 @@ const MODEL_OPENROUTER_FREE = 'openrouter/free';
 const HEAVY_TASKS = new Set(['build', 'build_plan', 'build_file', 'fix_code', 'error_fix']);
 
 const PERSONAL_EMAIL_DOMAINS = new Set([
-  'gmail.com',
-  'googlemail.com',
-  'yahoo.com',
-  'yahoo.co.in',
-  'yahoo.co.uk',
-  'outlook.com',
-  'hotmail.com',
-  'live.com',
-  'msn.com',
-  'icloud.com',
-  'me.com',
-  'mac.com',
-  'proton.me',
-  'protonmail.com',
-  'aol.com',
-  'rediffmail.com',
-  'zoho.com',
-  'gmx.com',
-  'yandex.com',
-  'mail.com',
-  'tutanota.com',
-  'fastmail.com',
+  'gmail.com', 'googlemail.com', 'yahoo.com', 'yahoo.co.in', 'yahoo.co.uk',
+  'outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'icloud.com',
+  'me.com', 'mac.com', 'proton.me', 'protonmail.com', 'aol.com',
+  'rediffmail.com', 'zoho.com', 'gmx.com', 'yandex.com', 'mail.com',
+  'tutanota.com', 'fastmail.com',
 ]);
 
 const ACADEMIC_SUFFIXES = [
-  '.edu',
-  '.ac.in',
-  '.edu.in',
-  '.ac.uk',
-  '.edu.au',
-  '.ac.jp',
-  '.edu.sg',
-  '.edu.cn',
-  '.edu.hk',
-  '.edu.ca',
-  '.ac.nz',
-  '.edu.my',
-  '.edu.ph',
-  '.ac.za',
-  '.edu.br',
-  '.edu.pk',
-  '.ac.kr',
-  '.edu.tw',
-  '.ernet.in',
-  '.res.in',
+  '.edu', '.ac.in', '.edu.in', '.ac.uk', '.edu.au', '.ac.jp',
+  '.edu.sg', '.edu.cn', '.edu.hk', '.edu.ca', '.ac.nz', '.edu.my',
+  '.edu.ph', '.ac.za', '.edu.br', '.edu.pk', '.ac.kr', '.edu.tw',
+  '.ernet.in', '.res.in',
 ];
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -84,7 +48,6 @@ const OTP_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_FREE_LIMIT = 20;
 const LICENSE_CACHE_TTL_MS = 5 * 60 * 1000;
 
-// Isolate-scoped in-memory rate limit & license validation caches (bounded size)
 const rateBuckets = new Map();
 const otpVerifyFailures = new Map();
 const licenseCache = new Map();
@@ -92,20 +55,14 @@ let ephemeralSecretBytes = null;
 
 function getOtpSecretBytes(env) {
   const configured = String(env?.OTP_SIGNING_SECRET || env?.DODO_PAYMENTS_API_KEY || '').trim();
-  if (configured) {
-    return new TextEncoder().encode(configured);
-  }
-  if (!ephemeralSecretBytes) {
-    ephemeralSecretBytes = crypto.getRandomValues(new Uint8Array(32));
-  }
+  if (configured) return new TextEncoder().encode(configured);
+  if (!ephemeralSecretBytes) ephemeralSecretBytes = crypto.getRandomValues(new Uint8Array(32));
   return ephemeralSecretBytes;
 }
 
 function toBase64Url(bytes) {
   let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
@@ -114,23 +71,42 @@ function fromBase64Url(str) {
   const normalized = str.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padLen);
   const binary = atob(normalized);
   const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
   return out;
+}
+
+async function verifyDodoWebhookSignature(request, rawBody, env) {
+  const secret = String(env?.DODO_WEBHOOK_SECRET || '').trim();
+  if (!secret) return false;
+
+  const webhookId = request.headers.get('webhook-id') || '';
+  const webhookTimestamp = request.headers.get('webhook-timestamp') || '';
+  const webhookSignature = request.headers.get('webhook-signature') || '';
+  if (!webhookId || !webhookTimestamp || !webhookSignature) return false;
+
+  // Reject replay attacks older than 5 minutes
+  const tsSec = Number(webhookTimestamp);
+  if (!Number.isFinite(tsSec) || Math.abs(Math.floor(Date.now() / 1000) - tsSec) > 300) {
+    return false;
+  }
+
+  const rawKey = secret.startsWith('whsec_') ? fromBase64Url(secret.slice(6)) : new TextEncoder().encode(secret);
+  const key = await crypto.subtle.importKey('raw', rawKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signedContent = new TextEncoder().encode(`${webhookId}.${webhookTimestamp}.${rawBody}`);
+  const expectedSigBytes = new Uint8Array(await crypto.subtle.sign('HMAC', key, signedContent));
+  let expectedB64 = '';
+  for (let i = 0; i < expectedSigBytes.length; i += 1) expectedB64 += String.fromCharCode(expectedSigBytes[i]);
+  expectedB64 = btoa(expectedB64);
+
+  const signatures = webhookSignature.split(' ').map((part) => part.replace(/^v1,/, '').trim());
+  return signatures.some((sig) => sig === expectedB64);
 }
 
 async function signOtpToken(email, otp, exp, env) {
   const salt = toBase64Url(crypto.getRandomValues(new Uint8Array(12)));
   const payloadStr = JSON.stringify({ email, exp, salt });
   const payloadB64 = toBase64Url(new TextEncoder().encode(payloadStr));
-  const key = await crypto.subtle.importKey(
-    'raw',
-    getOtpSecretBytes(env),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
+  const key = await crypto.subtle.importKey('raw', getOtpSecretBytes(env), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const message = new TextEncoder().encode(`${salt}|${email}|${otp}|${exp}`);
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, message));
   return `${payloadB64}.${toBase64Url(sig)}`;
@@ -142,18 +118,10 @@ async function verifyOtpToken(token, email, otp, env) {
     if (parts.length !== 2) return false;
     const [payloadB64, sigB64] = parts;
     const payload = JSON.parse(new TextDecoder().decode(fromBase64Url(payloadB64)));
-    if (!payload || payload.email !== email || typeof payload.exp !== 'number' || typeof payload.salt !== 'string') {
-      return false;
-    }
+    if (!payload || payload.email !== email || typeof payload.exp !== 'number' || typeof payload.salt !== 'string') return false;
     if (Date.now() > payload.exp) return false;
 
-    const key = await crypto.subtle.importKey(
-      'raw',
-      getOtpSecretBytes(env),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['verify']
-    );
+    const key = await crypto.subtle.importKey('raw', getOtpSecretBytes(env), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
     const sigBytes = fromBase64Url(sigB64);
     const message = new TextEncoder().encode(`${payload.salt}|${email}|${otp}|${payload.exp}`);
     return await crypto.subtle.verify('HMAC', key, sigBytes, message);
@@ -200,10 +168,7 @@ function buildCorsHeaders(request, env) {
   let allowOrigin = '*';
 
   if (rawAllowed && rawAllowed !== '*') {
-    const allowedList = rawAllowed
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const allowedList = rawAllowed.split(',').map((s) => s.trim()).filter(Boolean);
     allowOrigin = allowedList.includes(origin) ? origin : allowedList[0] || '*';
   }
 
@@ -290,9 +255,7 @@ async function validateProLicense(rawKey, rawInstanceId = '') {
     return { present: true, valid: cached.valid, error: cached.error };
   }
 
-  if (licenseCache.size > 1000) {
-    licenseCache.clear();
-  }
+  if (licenseCache.size > 1000) licenseCache.clear();
 
   try {
     const payload = {
@@ -301,10 +264,7 @@ async function validateProLicense(rawKey, rawInstanceId = '') {
     };
     const res = await fetch(DODO_VALIDATE_URL, {
       method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
@@ -330,27 +290,25 @@ async function validateProLicense(rawKey, rawInstanceId = '') {
 
 function sanitizeSafeReturnUrl(rawUrl, fallbackOrigin) {
   try {
-    const parsed = new URL(String(rawUrl || fallbackOrigin || 'https://deskpet.app'));
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.toString();
-    }
+    const parsed = new URL(String(rawUrl || fallbackOrigin || 'https://pixo.pages.dev'));
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.toString();
   } catch {
     // fallback
   }
-  return 'https://deskpet.app/#pricing';
+  return 'https://pixo.pages.dev/#pricing';
 }
 
 async function createDodoCheckout({ env, email = '', productId, studentVerified = false, returnUrl }) {
   const apiKey = String(env?.DODO_PAYMENTS_API_KEY || '').trim();
   const targetProductId = String(productId || env?.DODO_PRO_PRODUCT_ID || '').trim();
   if (!apiKey || !targetProductId) {
-    const slug = studentVerified ? 'deskpet-pro-student?discount=STUDENT50' : 'deskpet-pro';
-    return {
-      ok: true,
-      previewMode: true,
-      checkoutUrl: `https://checkout.dodopayments.com/buy/${slug}`,
-    };
+    const slug = studentVerified ? 'pixo-pro-student?discount=STUDENT50' : 'pixo-pro';
+    return { ok: true, previewMode: true, checkoutUrl: `https://checkout.dodopayments.com/buy/${slug}` };
   }
+
+  const checkoutEndpoint = apiKey.startsWith('dodo_test_')
+    ? 'https://test.dodopayments.com/checkouts'
+    : DODO_CHECKOUTS_URL;
 
   const payload = {
     product_cart: [{ product_id: targetProductId, quantity: 1 }],
@@ -367,7 +325,7 @@ async function createDodoCheckout({ env, email = '', productId, studentVerified 
     return_url: sanitizeSafeReturnUrl(returnUrl),
   };
 
-  const res = await fetch(DODO_CHECKOUTS_URL, {
+  const res = await fetch(checkoutEndpoint, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -384,12 +342,7 @@ async function createDodoCheckout({ env, email = '', productId, studentVerified 
       error: typeof data?.message === 'string' ? data.message : 'Could not create Dodo Payments checkout session.',
     };
   }
-  return {
-    ok: true,
-    previewMode: false,
-    sessionId: String(data?.session_id || ''),
-    checkoutUrl,
-  };
+  return { ok: true, previewMode: false, sessionId: String(data?.session_id || ''), checkoutUrl };
 }
 
 async function handleStudentSendOtp(request, env, body, corsHeaders) {
@@ -400,9 +353,7 @@ async function handleStudentSendOtp(request, env, body, corsHeaders) {
   }
 
   const check = validateAcademicEmail(body?.email);
-  if (!check.ok) {
-    return jsonResponse({ error: check.error }, 400, corsHeaders);
-  }
+  if (!check.ok) return jsonResponse({ error: check.error }, 400, corsHeaders);
 
   const resendKey = String(env?.RESEND_API_KEY || '').trim();
   const isPreview = !resendKey;
@@ -411,46 +362,29 @@ async function handleStudentSendOtp(request, env, body, corsHeaders) {
   const otpToken = await signOtpToken(check.email, otp, exp, env);
 
   if (resendKey) {
-    const fromEmail = String(env?.RESEND_FROM_EMAIL || 'DeskPet <onboarding@resend.dev>').trim();
+    const fromEmail = String(env?.RESEND_FROM_EMAIL || 'Pixo <onboarding@resend.dev>').trim();
     const resendRes = await fetch(RESEND_API_URL, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${resendKey}`,
-        'Content-Type': 'application/json',
-      },
+      headers: { Authorization: `Bearer ${resendKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         from: fromEmail,
         to: [check.email],
-        subject: 'Your DeskPet Student 50% Off Verification Code',
-        text: `Your 6-digit DeskPet Student verification code is ${otp}. It expires in 10 minutes and unlocks 50% off Pro Pass (STUDENT50).`,
+        subject: 'Your Pixo Student 50% Off Verification Code',
+        text: `Your 6-digit Pixo Student verification code is ${otp}. It expires in 10 minutes and unlocks 50% off Pro Pass (STUDENT50).`,
       }),
     });
     if (!resendRes.ok) {
       return jsonResponse({ error: 'Could not send verification email right now. Please try again.' }, 502, corsHeaders);
     }
     return jsonResponse(
-      {
-        ok: true,
-        previewMode: false,
-        otpToken,
-        expiresInSec: 600,
-        message: `6-digit verification code sent to ${check.email}.`,
-      },
+      { ok: true, previewMode: false, otpToken, expiresInSec: 600, message: `6-digit verification code sent to ${check.email}.` },
       200,
       corsHeaders
     );
   }
 
-  console.info(`[DeskPet Student OTP] Preview mode triggered for domain ${check.domain}`);
   return jsonResponse(
-    {
-      ok: true,
-      previewMode: true,
-      devHintCode: '123456',
-      otpToken,
-      expiresInSec: 600,
-      message: `Dev preview: enter code 123456 to verify ${check.email}.`,
-    },
+    { ok: true, previewMode: true, devHintCode: '123456', otpToken, expiresInSec: 600, message: `Dev preview: enter code 123456 to verify ${check.email}.` },
     200,
     corsHeaders
   );
@@ -459,9 +393,7 @@ async function handleStudentSendOtp(request, env, body, corsHeaders) {
 async function handleStudentVerifyOtp(request, env, body, corsHeaders) {
   const ip = getClientIp(request);
   const check = validateAcademicEmail(body?.email);
-  if (!check.ok) {
-    return jsonResponse({ error: check.error }, 400, corsHeaders);
-  }
+  if (!check.ok) return jsonResponse({ error: check.error }, 400, corsHeaders);
 
   const lockKey = `${ip}::${check.email}`;
   if (!checkOtpFailureLock(lockKey)) {
@@ -491,9 +423,7 @@ async function handleStudentVerifyOtp(request, env, body, corsHeaders) {
     studentVerified: true,
     returnUrl: body?.returnUrl || request.headers.get('Origin') || '',
   });
-  if (!checkout.ok) {
-    return jsonResponse({ error: checkout.error }, 502, corsHeaders);
-  }
+  if (!checkout.ok) return jsonResponse({ error: checkout.error }, 502, corsHeaders);
 
   return jsonResponse(
     {
@@ -534,9 +464,7 @@ function parseJsonSafe(rawText) {
   } catch {
     const start = cleaned.indexOf('{');
     const end = cleaned.lastIndexOf('}');
-    if (start >= 0 && end > start) {
-      return JSON.parse(cleaned.slice(start, end + 1));
-    }
+    if (start >= 0 && end > start) return JSON.parse(cleaned.slice(start, end + 1));
     return null;
   }
 }
@@ -546,52 +474,29 @@ async function callGemini({ apiKey, model, prompt, systemPrompt, jsonMode = fals
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:${action}`;
 
   const generationConfig = { maxOutputTokens: model === MODEL_QUICK ? 1200 : 2800 };
-  if (jsonMode) {
-    generationConfig.responseMimeType = 'application/json';
-  }
+  if (jsonMode) generationConfig.responseMimeType = 'application/json';
 
-  const body = {
-    contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    generationConfig,
-  };
-  if (systemPrompt) {
-    body.systemInstruction = { parts: [{ text: systemPrompt }] };
-  }
+  const body = { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig };
+  if (systemPrompt) body.systemInstruction = { parts: [{ text: systemPrompt }] };
 
   return fetch(url, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
     body: JSON.stringify(body),
   });
 }
 
 async function callOpenRouterFree({ apiKey, prompt, systemPrompt, jsonMode = false, stream = false }) {
   const messages = [];
-  if (systemPrompt) {
-    messages.push({ role: 'system', content: systemPrompt });
-  }
+  if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
   messages.push({ role: 'user', content: prompt });
 
-  const payload = {
-    model: MODEL_OPENROUTER_FREE,
-    messages,
-    max_tokens: 1400,
-    stream: Boolean(stream),
-  };
-  if (jsonMode) {
-    payload.response_format = { type: 'json_object' };
-  }
+  const payload = { model: MODEL_OPENROUTER_FREE, messages, max_tokens: 1400, stream: Boolean(stream) };
+  if (jsonMode) payload.response_format = { type: 'json_object' };
 
   return fetch(OPENROUTER_API_URL, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-      'X-Title': 'DeskPet Proxy',
-    },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, 'X-Title': 'Pixo Proxy' },
     body: JSON.stringify(payload),
   });
 }
@@ -605,9 +510,7 @@ function streamGeminiAsSse(upstreamRes, meta, corsHeaders) {
       const reader = upstreamRes.body.getReader();
       let buffer = '';
       try {
-        controller.enqueue(
-          encoder.encode(`event: meta\ndata: ${JSON.stringify(meta)}\n\n`)
-        );
+        controller.enqueue(encoder.encode(`event: meta\ndata: ${JSON.stringify(meta)}\n\n`));
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -625,11 +528,7 @@ function streamGeminiAsSse(upstreamRes, meta, corsHeaders) {
               const delta = Array.isArray(parts)
                 ? parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('')
                 : '';
-              if (delta) {
-                controller.enqueue(
-                  encoder.encode(`data: ${JSON.stringify({ delta })}\n\n`)
-                );
-              }
+              if (delta) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ delta })}\n\n`));
             } catch {
               // ignore malformed partial SSE chunk
             }
@@ -637,9 +536,7 @@ function streamGeminiAsSse(upstreamRes, meta, corsHeaders) {
         }
         controller.enqueue(encoder.encode('data: [DONE]\n\n'));
       } catch {
-        controller.enqueue(
-          encoder.encode(`event: error\ndata: ${JSON.stringify({ error: 'Stream interrupted.' })}\n\n`)
-        );
+        controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ error: 'Stream interrupted.' })}\n\n`));
       } finally {
         controller.close();
       }
@@ -648,11 +545,7 @@ function streamGeminiAsSse(upstreamRes, meta, corsHeaders) {
 
   return new Response(transformed, {
     status: 200,
-    headers: {
-      ...corsHeaders,
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-    },
+    headers: { ...corsHeaders, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' },
   });
 }
 
@@ -665,9 +558,7 @@ function streamOpenRouterAsSse(upstreamRes, meta, corsHeaders) {
       const reader = upstreamRes.body.getReader();
       let buffer = '';
       try {
-        controller.enqueue(
-          encoder.encode(`event: meta\ndata: ${JSON.stringify(meta)}\n\n`)
-        );
+        controller.enqueue(encoder.encode(`event: meta\ndata: ${JSON.stringify(meta)}\n\n`));
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -682,11 +573,7 @@ function streamOpenRouterAsSse(upstreamRes, meta, corsHeaders) {
             try {
               const parsed = JSON.parse(raw);
               const delta = parsed?.choices?.[0]?.delta?.content || '';
-              if (delta) {
-                controller.enqueue(
-                  encoder.encode(`data: ${JSON.stringify({ delta })}\n\n`)
-                );
-              }
+              if (delta) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ delta })}\n\n`));
             } catch {
               // ignore partial frame
             }
@@ -694,9 +581,7 @@ function streamOpenRouterAsSse(upstreamRes, meta, corsHeaders) {
         }
         controller.enqueue(encoder.encode('data: [DONE]\n\n'));
       } catch {
-        controller.enqueue(
-          encoder.encode(`event: error\ndata: ${JSON.stringify({ error: 'Stream interrupted.' })}\n\n`)
-        );
+        controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ error: 'Stream interrupted.' })}\n\n`));
       } finally {
         controller.close();
       }
@@ -705,18 +590,14 @@ function streamOpenRouterAsSse(upstreamRes, meta, corsHeaders) {
 
   return new Response(transformed, {
     status: 200,
-    headers: {
-      ...corsHeaders,
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-    },
+    headers: { ...corsHeaders, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' },
   });
 }
 
 function buildRouteInstructions(pathname, body) {
   if (pathname === '/api/pet/assist') {
     const mode = String(body?.mode || 'auto').slice(0, 32);
-    const petName = String(body?.petName || 'Bit').slice(0, 24) || 'Bit';
+    const petName = String(body?.petName || 'Pixo').slice(0, 24) || 'Pixo';
     const command = String(body?.command || '').slice(0, 600);
     const targetRole = String(body?.targetRole || '').slice(0, 2400);
     const contextText = String(body?.contextText || '').slice(0, 12000);
@@ -738,9 +619,7 @@ function buildRouteInstructions(pathname, body) {
       : isAtsMode
         ? [
             `You are ${petName}, a sharp ATS resume reviewer and technical career coach.`,
-            targetRole
-              ? `Match this resume directly against the Target Job Description: "${targetRole}".`
-              : 'Audit this resume for general tech ATS compatibility.',
+            targetRole ? `Match this resume directly against the Target Job Description: "${targetRole}".` : 'Audit this resume for general tech ATS compatibility.',
             'Audit ATS formatting, weak passive action verbs, missing quantifiable impact metrics, and keyword gaps.',
             'Put 3 crisp fixes in `bullets` and 3-4 ready-to-paste improved "• ..." bullets in `fixSnippet` (no markdown fences).',
             'Return strictly valid JSON with keys: kind ("ats_audit"), headline, bullets, fixSnippet, suggestedTool, reaction.',
@@ -755,9 +634,7 @@ function buildRouteInstructions(pathname, body) {
       targetRole ? `Target Role / JD: ${targetRole}` : '',
       command ? `User request: ${command}` : 'User request: Summarize the provided content into 3 plain-English bullets.',
       contextText ? `\nContent:\n${contextText}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    ].filter(Boolean).join('\n');
     return { prompt, systemPrompt, taskType: isFixCode ? 'fix_code' : String(body?.taskType || 'chat'), jsonMode: true };
   }
 
@@ -813,7 +690,7 @@ export default {
 
     const url = new URL(request.url);
     if (request.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/health')) {
-      return jsonResponse({ ok: true, service: 'deskpet-worker' }, 200, corsHeaders);
+      return jsonResponse({ ok: true, service: 'pixo-worker' }, 200, corsHeaders);
     }
 
     if (request.method !== 'POST') {
@@ -825,15 +702,24 @@ export default {
       return jsonResponse({ error: 'Payload too large.' }, 413, corsHeaders);
     }
 
+    let rawText = '';
     let body;
     try {
-      const rawText = await request.text();
+      rawText = await request.text();
       if (rawText.length > MAX_BODY_BYTES) {
         return jsonResponse({ error: 'Payload too large.' }, 413, corsHeaders);
       }
       body = rawText ? JSON.parse(rawText) : {};
     } catch {
       return jsonResponse({ error: 'Invalid JSON request body.' }, 400, corsHeaders);
+    }
+
+    if (url.pathname === '/dodo/webhook') {
+      const verified = await verifyDodoWebhookSignature(request, rawText, env);
+      if (!verified) {
+        return jsonResponse({ error: 'Invalid Dodo webhook signature.' }, 401, corsHeaders);
+      }
+      return jsonResponse({ ok: true, received: true }, 200, corsHeaders);
     }
 
     if (url.pathname === '/student/send-otp') {
@@ -945,7 +831,6 @@ export default {
       }
     }
 
-    // Automatic fallback to openrouter/free on 429 rate limits (or if only OPENROUTER_API_KEY is set)
     if ((!upstreamRes || (!isPro && upstreamRes.status === 429) || (upstreamRes.status === 429 && openrouterKey)) && openrouterKey) {
       providerUsed = 'openrouter';
       modelUsed = MODEL_OPENROUTER_FREE;
@@ -996,7 +881,6 @@ export default {
 
     const estimatedTokens = Math.ceil((safePrompt.length + text.length) / 4);
 
-    // Format compatibility when targeted by DeskPet structured routes
     if (url.pathname === '/api/pet/assist' || url.pathname === '/api/pet/build-plan' || url.pathname === '/api/pet/build-file') {
       const parsed = parseJsonSafe(text) || {};
       return jsonResponse(
