@@ -89,6 +89,7 @@ export function VitalsMoodOverlay({ mood = 'calm', petState = 'idle', vitals = n
  * @param {{
  *   notice: { path: string, name: string, ext: string, isImage: boolean, headline: string, message: string } | null,
  *   style: React.CSSProperties,
+ *   bubbleRef?: React.RefObject<HTMLDivElement | null>,
  *   onTldr: () => void,
  *   onPanicClean: () => void,
  *   onCompress: (path: string) => void,
@@ -99,6 +100,7 @@ export function VitalsMoodOverlay({ mood = 'calm', petState = 'idle', vitals = n
 export function DownloadWatchdogBubble({
   notice,
   style,
+  bubbleRef,
   onTldr,
   onPanicClean,
   onCompress,
@@ -109,6 +111,7 @@ export function DownloadWatchdogBubble({
 
   return (
     <div
+      ref={bubbleRef}
       className="dp-toast dp-toast--code"
       style={style}
       role="status"

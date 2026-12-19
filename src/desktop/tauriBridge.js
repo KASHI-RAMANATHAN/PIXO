@@ -20,6 +20,20 @@ export async function setClickThrough(ignore) {
   }
 }
 
+export async function getCursorClientPos() {
+  const invoke = getInvoke();
+  if (!invoke) return null;
+  try {
+    const pos = await invoke('get_cursor_client_pos');
+    if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
+      return pos;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getExeFilename() {
   const invoke = getInvoke();
   if (!invoke) return '';
@@ -597,6 +611,8 @@ export function subscribeTrayEvents(handlers = {}) {
       .catch(() => {});
   };
 
+  bind('tray:toggle-hud', handlers.onToggleHud);
+  bind('tray:open-hud', handlers.onOpenHud);
   bind('tray:toggle-pause', handlers.onPause);
   bind('tray:open-settings', handlers.onSettings);
 

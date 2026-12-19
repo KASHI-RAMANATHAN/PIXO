@@ -80,6 +80,7 @@ import {
   removeFromStash,
 } from './desktop/pocketStash';
 import {
+  getCursorClientPos,
   getDefaultProjectsDir,
   getExeFilename,
   getMediaStatus,
@@ -285,12 +286,15 @@ export default function App() {
   const actorRef = useRef<HTMLDivElement | null>(null);
   const pillRef = useRef<HTMLDivElement | null>(null);
   const alertRef = useRef<HTMLDivElement | null>(null);
+  const toastRef = useRef<HTMLDivElement | null>(null);
+  const downloadRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const licenseInputRef = useRef<HTMLInputElement | null>(null);
   const statusTimerRef = useRef<number | null>(null);
   const progressTimerRef = useRef<number | null>(null);
   const lastSeenClipRef = useRef<string>('');
-  const clickThroughRef = useRef<boolean>(false);
+  const lastTrayToggleAtRef = useRef<number>(0);
+  const clickThroughRef = useRef<boolean>(isTauri);
 
   const dragRef = useRef({
     active: false,
@@ -506,8 +510,34 @@ export default function App() {
     window.addEventListener('resize', onResize);
 
     const unsubTray = subscribeTrayEvents({
+      onToggleHud: () => {
+        lastTrayToggleAtRef.current = performance.now();
+        soundSynth.playClick();
+        setPillOpen((prev) => {
+          const next = !prev;
+          if (next && isTauri) {
+            clickThroughRef.current = false;
+            void setClickThrough(false);
+          }
+          return next;
+        });
+      },
+      onOpenHud: () => {
+        lastTrayToggleAtRef.current = performance.now();
+        soundSynth.playClick();
+        if (isTauri) {
+          clickThroughRef.current = false;
+          void setClickThrough(false);
+        }
+        setPillOpen(true);
+      },
       onPause: () => setPaused((p) => !p),
       onSettings: () => {
+        lastTrayToggleAtRef.current = performance.now();
+        if (isTauri) {
+          clickThroughRef.current = false;
+          void setClickThrough(false);
+        }
         setActiveTab('settings');
         setPillOpen(true);
       },
@@ -586,12 +616,20 @@ export default function App() {
     }
   }, [pillOpen, clipboardAlert, checkClipboardForTool]);
 
-  // Alt+Space toggles command pill; Escape closes it
+  // CommandOrControl+Shift+P (Ctrl+Shift+P / Cmd+Shift+P) toggles command pill; Escape closes it
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (viewMode !== 'overlay') return;
-      if (e.altKey && (e.code === 'Space' || e.key === ' ')) {
+      const isCmdShiftP =
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.code === 'KeyP' || e.key.toLowerCase() === 'p');
+      if (isCmdShiftP) {
         e.preventDefault();
+        if (isTauri && performance.now() - lastTrayToggleAtRef.current < 180) {
+          return;
+        }
         soundSynth.playClick();
         setPillOpen((o) => !o);
       } else if (e.key === 'Escape') {
@@ -602,7 +640,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [viewMode]);
+  }, [viewMode, isTauri]);
 
   // 60fps desktop pet physics loop
   useEffect(() => {
@@ -635,37 +673,91 @@ export default function App() {
 
   // Smooth cursor eye tracking + dynamic Tauri cursor click-through
   useEffect(() => {
-    const onPointerMove = (e: PointerEvent) => {
+    const evaluateClickThroughAt = (clientX: number, clientY: number) => {
+      if (!isTauri) return;
+      const overActor = isPointInRect(clientX, clientY, actorRef.current?.getBoundingClientRect(), 6);
+      const overPill = pillOpen && isPointInRect(clientX, clientY, pillRef.current?.getBoundingClientRect(), 2);
+      const overAlert =
+        Boolean(clipboardAlert) && isPointInRect(clientX, clientY, alertRef.current?.getBoundingClientRect(), 2);
+      const overToast =
+        !pillOpen && !clipboardAlert && Boolean(toast) && isPointInRect(clientX, clientY, toastRef.current?.getBoundingClientRect(), 2);
+      const overDownload =
+        !pillOpen &&
+        !clipboardAlert &&
+        !toast &&
+        Boolean(downloadNotice) &&
+        isPointInRect(clientX, clientY, downloadRef.current?.getBoundingClientRect(), 2);
+      const shouldIgnore = !(
+        dragRef.current.active ||
+        Boolean(notepadPreview) ||
+        overActor ||
+        overPill ||
+        overAlert ||
+        overToast ||
+        overDownload
+      );
+      if (clickThroughRef.current !== shouldIgnore) {
+        clickThroughRef.current = shouldIgnore;
+        void setClickThrough(shouldIgnore);
+      }
+    };
+
+    const updateEyeLook = (clientX: number, clientY: number) => {
       if (stageRef.current) {
-        stageRef.current.style.setProperty('--dp-spot-x', `${e.clientX}px`);
-        stageRef.current.style.setProperty('--dp-spot-y', `${e.clientY}px`);
+        stageRef.current.style.setProperty('--dp-spot-x', `${clientX}px`);
+        stageRef.current.style.setProperty('--dp-spot-y', `${clientY}px`);
       }
 
       const sim = simRef.current;
       if (sim) {
         const eyeCx = sim.x;
         const eyeCy = sim.y - PET_SIZE * 0.56;
-        const dx = e.clientX - eyeCx;
-        const dy = e.clientY - eyeCy;
+        const dx = clientX - eyeCx;
+        const dy = clientY - eyeCy;
         const dist = Math.hypot(dx, dy) || 1;
         const factor = Math.min(1, dist / 220);
         setLook({ x: (dx / dist) * factor, y: (dy / dist) * factor });
       }
+    };
 
-      if (isTauri) {
-        const overActor = isPointInRect(e.clientX, e.clientY, actorRef.current?.getBoundingClientRect());
-        const overPill = pillOpen && isPointInRect(e.clientX, e.clientY, pillRef.current?.getBoundingClientRect());
-        const overAlert = Boolean(clipboardAlert) && isPointInRect(e.clientX, e.clientY, alertRef.current?.getBoundingClientRect());
-        const shouldIgnore = !(dragRef.current.active || overActor || overPill || overAlert);
-        if (clickThroughRef.current !== shouldIgnore) {
-          clickThroughRef.current = shouldIgnore;
-          void setClickThrough(shouldIgnore);
-        }
-      }
+    const onPointerMove = (e: PointerEvent) => {
+      updateEyeLook(e.clientX, e.clientY);
+      evaluateClickThroughAt(e.clientX, e.clientY);
     };
     window.addEventListener('pointermove', onPointerMove, { passive: true });
-    return () => window.removeEventListener('pointermove', onPointerMove);
-  }, [isTauri, pillOpen, clipboardAlert]);
+
+    if (!isTauri) {
+      return () => window.removeEventListener('pointermove', onPointerMove);
+    }
+
+    if (notepadPreview && clickThroughRef.current) {
+      clickThroughRef.current = false;
+      void setClickThrough(false);
+    }
+
+    // Poll OS cursor position in Tauri because Windows WS_EX_TRANSPARENT suppresses pointermove while click-through is true
+    let disposed = false;
+    let inFlight = false;
+    const pollId = window.setInterval(async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      try {
+        const pos = await getCursorClientPos();
+        if (!disposed && pos) {
+          updateEyeLook(pos.x, pos.y);
+          evaluateClickThroughAt(pos.x, pos.y);
+        }
+      } finally {
+        inFlight = false;
+      }
+    }, 45);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(pollId);
+      window.removeEventListener('pointermove', onPointerMove);
+    };
+  }, [isTauri, pillOpen, clipboardAlert, toast, downloadNotice, notepadPreview]);
 
   // Poll media status occasionally when Vibe Sync is on in native Tauri build
   useEffect(() => {
@@ -2204,7 +2296,7 @@ export default function App() {
             <div className="dp-preview-eyebrow">LIVE DESKTOP OVERLAY</div>
             <p className="dp-preview-title">{petConfig.petName}</p>
             <p className="dp-preview-sub">
-              Click {petConfig.petName} or press <span className="dp-kbd">Alt</span> + <span className="dp-kbd">Space</span> for quick actions. Drag notes or links directly onto your pet to stash them.
+              Click {petConfig.petName} or press <span className="dp-kbd">{typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.userAgent) ? 'Cmd' : 'Ctrl'}</span> + <span className="dp-kbd">Shift</span> + <span className="dp-kbd">P</span> for quick actions. Drag notes or links directly onto your pet to stash them.
             </p>
           </div>
         </>
@@ -2361,6 +2453,7 @@ export default function App() {
       {/* Personality-driven speech bubble / toast with optional ATS bullets, snippet copy, fuel badge, or Undo */}
       {!pillOpen && !clipboardAlert && toast && (
         <div
+          ref={toastRef}
           className={`dp-toast ${toast.code || (toast.bullets && toast.bullets.length > 0) ? 'dp-toast--code' : ''}`}
           style={{
             left: `${Math.max(12, Math.min(viewport.width - 344, Math.round(pose.x - 155)))}px`,
@@ -2418,6 +2511,7 @@ export default function App() {
       {/* Downloads Folder Watchdog non-intrusive bubble */}
       {!pillOpen && !clipboardAlert && !toast && downloadNotice && (
         <DownloadWatchdogBubble
+          bubbleRef={downloadRef}
           notice={downloadNotice}
           style={{
             left: `${Math.max(12, Math.min(viewport.width - 344, Math.round(pose.x - 155)))}px`,
@@ -2626,7 +2720,12 @@ export default function App() {
   );
 }
 
-function isPointInRect(x: number, y: number, rect?: DOMRect): boolean {
+function isPointInRect(x: number, y: number, rect?: DOMRect, pad = 0): boolean {
   if (!rect) return false;
-  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+  return (
+    x >= rect.left - pad &&
+    x <= rect.right + pad &&
+    y >= rect.top - pad &&
+    y <= rect.bottom + pad
+  );
 }

@@ -10,6 +10,7 @@ mod active_window;
 pub mod content_search;
 pub mod downloads_watchdog;
 pub mod eyedropper;
+mod pet_tools;
 pub mod vitals_engine;
 
 const MAX_SEARCH_DEPTH: usize = 3;
@@ -1074,9 +1075,134 @@ pub fn start_os_superpowers(app: tauri::AppHandle) {
     downloads_watchdog::spawn_downloads_watchdog(app);
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkAreaMetrics {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorClientPos {
+    pub x: f64,
+    pub y: f64,
+}
+
+fn fit_window_to_work_area(window: &tauri::WebviewWindow) {
+    if let Ok(Some(monitor)) = window.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let area = monitor.work_area();
+        let _ = window.set_position(tauri::LogicalPosition::new(
+            area.position.x as f64 / scale,
+            area.position.y as f64 / scale,
+        ));
+        let _ = window.set_size(tauri::LogicalSize::new(
+            area.size.width as f64 / scale,
+            area.size.height as f64 / scale,
+        ));
+    }
+}
+
 /// Hosts Tauri command wrappers in a submodule so `#[tauri::command]` macro exports
 /// do not collide (E0255) with `pub` functions defined at the crate root.
 pub mod commands {
+    #[tauri::command]
+    pub fn set_click_through(window: tauri::WebviewWindow, ignore: bool) -> Result<(), String> {
+        window
+            .set_ignore_cursor_events(ignore)
+            .map_err(|e| format!("Failed to update cursor pass-through: {}", e))
+    }
+
+    #[tauri::command]
+    pub fn get_cursor_client_pos(
+        window: tauri::WebviewWindow,
+    ) -> Result<super::CursorClientPos, String> {
+        let cursor = window
+            .cursor_position()
+            .map_err(|e| format!("Failed to read cursor position: {}", e))?;
+        let win_pos = window
+            .inner_position()
+            .map_err(|e| format!("Failed to read window position: {}", e))?;
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
+        Ok(super::CursorClientPos {
+            x: (cursor.x - win_pos.x as f64) / scale,
+            y: (cursor.y - win_pos.y as f64) / scale,
+        })
+    }
+
+    #[tauri::command]
+    pub fn get_active_app() -> super::active_window::ActiveAppInfo {
+        super::active_window::poll_active_app()
+    }
+
+    #[tauri::command]
+    pub fn get_work_area(window: tauri::WebviewWindow) -> Result<super::WorkAreaMetrics, String> {
+        let monitor = window
+            .primary_monitor()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "No primary monitor detected".to_string())?;
+        let scale = monitor.scale_factor();
+        let area = monitor.work_area();
+        Ok(super::WorkAreaMetrics {
+            x: area.position.x as f64 / scale,
+            y: area.position.y as f64 / scale,
+            width: area.size.width as f64 / scale,
+            height: area.size.height as f64 / scale,
+            scale_factor: scale,
+        })
+    }
+
+    #[tauri::command]
+    pub fn get_exe_filename() -> String {
+        super::pet_tools::get_exe_filename()
+    }
+
+    #[tauri::command]
+    pub fn panic_clean() -> super::pet_tools::PanicCleanResult {
+        super::pet_tools::panic_clean()
+    }
+
+    #[tauri::command]
+    pub fn undo_panic_clean(
+        moves: Vec<super::pet_tools::FileMove>,
+    ) -> super::pet_tools::ToolResult {
+        super::pet_tools::undo_panic_clean(moves)
+    }
+
+    #[tauri::command]
+    pub fn get_media_status() -> super::pet_tools::MediaStatus {
+        super::pet_tools::get_media_status()
+    }
+
+    #[tauri::command]
+    pub fn open_safe_url(url: String) -> Result<(), String> {
+        super::pet_tools::open_url_os(&url)
+    }
+
+    #[tauri::command]
+    pub fn launch_workspace(mode: String) -> super::pet_tools::ToolResult {
+        super::pet_tools::launch_workspace(&mode)
+    }
+
+    #[tauri::command]
+    pub fn run_safe_macro(macro_id: String) -> super::pet_tools::ToolResult {
+        super::pet_tools::run_macro(&macro_id)
+    }
+
+    #[tauri::command]
+    pub fn read_clipboard_text() -> String {
+        let clip = super::pet_tools::read_clipboard_os();
+        if clip.is_empty() {
+            super::read_clipboard_plain()
+        } else {
+            clip
+        }
+    }
+
     #[tauri::command]
     pub fn search_user_files(query: String) -> Vec<super::FileSearchResult> {
         super::search_user_files(query)
@@ -1135,6 +1261,144 @@ pub mod commands {
     pub fn check_call_active() -> super::CallStatus {
         super::check_call_active()
     }
+}
+
+pub fn run() {
+    use tauri::{
+        menu::{Menu, MenuItem},
+        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+        Emitter, Manager,
+    };
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            let _ = app.emit("tray:open-hud", ());
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app.emit("tray:toggle-hud", ());
+                    }
+                })
+                .build(),
+        )
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                fit_window_to_work_area(&win);
+                let _ = win.set_ignore_cursor_events(true);
+            }
+
+            let _ = app.global_shortcut().register("CommandOrControl+Shift+P");
+
+            let toggle_hud_item =
+                MenuItem::with_id(app, "toggle_hud", "Toggle Pet HUD", true, None::<&str>)?;
+            let pause_item =
+                MenuItem::with_id(app, "pause", "Pause / Resume Pet", true, None::<&str>)?;
+            let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Pixo", true, None::<&str>)?;
+            let menu =
+                Menu::with_items(app, &[&toggle_hud_item, &pause_item, &settings_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&menu)
+                .tooltip("Pixo")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                    "toggle_hud" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app_handle.emit("tray:toggle-hud", ());
+                    }
+                    "pause" => {
+                        let _ = app_handle.emit("tray:toggle-pause", ());
+                    }
+                    "settings" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app_handle.emit("tray:open-settings", ());
+                    }
+                    "quit" => {
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app_handle = tray.app_handle();
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app_handle.emit("tray:toggle-hud", ());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
+
+            start_os_superpowers(app.handle().clone());
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::set_click_through,
+            commands::get_cursor_client_pos,
+            commands::get_active_app,
+            commands::get_work_area,
+            commands::get_exe_filename,
+            commands::panic_clean,
+            commands::undo_panic_clean,
+            commands::get_media_status,
+            commands::open_safe_url,
+            commands::launch_workspace,
+            commands::run_safe_macro,
+            commands::read_clipboard_text,
+            commands::search_user_files,
+            commands::open_local_path,
+            commands::reveal_local_path,
+            commands::get_default_projects_dir,
+            commands::open_in_vscode,
+            commands::stream_write_file,
+            commands::read_active_screen_text,
+            commands::open_text_in_editor,
+            commands::toggle_keep_awake,
+            commands::compress_image,
+            commands::check_call_active,
+            vitals_engine::get_system_vitals,
+            eyedropper::pick_screen_color,
+            content_search::search_file_contents
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Pixo");
 }
 
 

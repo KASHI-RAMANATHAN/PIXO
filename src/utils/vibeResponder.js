@@ -10,8 +10,10 @@ function safeCount(n) {
 
 function formatBestie(event, data) {
   switch (event) {
-    case 'greeting':
-      return `hey bestie, ${data.petName || 'bit'} is up. click me or hit alt+space`;
+    case 'greeting': {
+      const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.userAgent);
+      return `hey bestie, ${data.petName || 'bit'} is up. click me or hit ${isMac ? 'cmd+shift+p' : 'ctrl+shift+p'}`;
+    }
     case 'panic_clean_done': {
       const n = safeCount(data.count);
       if (n === 0) return 'your downloads & desktop are already spotless tbh.';

@@ -77,8 +77,8 @@ const PREVIEW_TEXT_FILES = [
     sizeBytes: 5120,
     lines: [
       'export function useShortcuts(onTogglePill) {',
-      '  // Bind Alt+Space global command launcher and Escape dismiss',
-      '  return { shortcut: "Alt+Space" };',
+      '  // Bind CommandOrControl+Shift+P global command launcher and Escape dismiss',
+      '  return { shortcut: "CommandOrControl+Shift+P" };',
       '}',
     ],
   },
