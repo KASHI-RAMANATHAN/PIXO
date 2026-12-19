@@ -17,16 +17,9 @@ jobs:
           node-version: 20
       - uses: dtolnay/rust-toolchain@stable
       - run: npm install --legacy-peer-deps
-      - name: Generate Tauri App Icons
+      - name: Generate Tauri App Icons from PIXO.svg
         run: |
-          node -e "
-            const fs = require('fs');
-            fs.mkdirSync('src-tauri/icons', { recursive: true });
-            if (!fs.existsSync('app-icon.png')) {
-              const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
-              fs.writeFileSync('app-icon.png', png);
-            }
-          "
+          npx --yes sharp-cli -i PIXO.svg -o app-icon.png resize 1024 1024
           npx --yes @tauri-apps/cli@2 icon app-icon.png
       - uses: tauri-apps/tauri-action@v0
         env:
