@@ -152,29 +152,60 @@ fn parse_drive_query(query_lower: &str) -> (Option<char>, String) {
     (drive, cleaned)
 }
 
+fn normalize_match_name(raw: &str) -> String {
+    raw.to_lowercase()
+        .chars()
+        .map(|c| if c == '_' || c == '-' || c.is_whitespace() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn compact_match_name(raw: &str) -> String {
+    normalize_match_name(raw).replace(' ', "")
+}
+
 fn match_score(file_name_lower: &str, query_lower: &str) -> Option<u8> {
-    if query_lower.is_empty() {
+    let cand_norm = normalize_match_name(file_name_lower);
+    let query_norm = normalize_match_name(query_lower);
+    let cand_compact = compact_match_name(file_name_lower);
+    let query_compact = compact_match_name(query_lower);
+
+    if query_norm.is_empty() && query_compact.is_empty() {
         return Some(1);
     }
-    if file_name_lower == query_lower {
+    if cand_norm == query_norm
+        || (!query_compact.is_empty() && cand_compact == query_compact)
+    {
         return Some(4);
     }
-    if file_name_lower.starts_with(query_lower) {
+    if (!query_norm.is_empty() && cand_norm.starts_with(&query_norm))
+        || (!query_compact.is_empty() && cand_compact.starts_with(&query_compact))
+    {
         return Some(3);
     }
     let stem = Path::new(file_name_lower)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(file_name_lower);
-    if stem == query_lower || stem.starts_with(query_lower) {
+    let stem_norm = normalize_match_name(stem);
+    let stem_compact = compact_match_name(stem);
+    if stem_norm == query_norm
+        || (!query_compact.is_empty() && stem_compact == query_compact)
+        || (!query_norm.is_empty() && stem_norm.starts_with(&query_norm))
+        || (!query_compact.is_empty() && stem_compact.starts_with(&query_compact))
+    {
         return Some(3);
     }
-    if file_name_lower.contains(query_lower) {
+    if (!query_norm.is_empty() && cand_norm.contains(&query_norm))
+        || (!query_compact.is_empty() && cand_compact.contains(&query_compact))
+    {
         return Some(2);
     }
     // Multi-token AND match so "budget pdf" finds "Q4_Budget_Summary.pdf"
-    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
-    if tokens.len() > 1 && tokens.iter().all(|t| file_name_lower.contains(t)) {
+    let tokens: Vec<&str> = query_norm.split_whitespace().collect();
+    if tokens.len() > 1 && tokens.iter().all(|t| cand_norm.contains(t) || cand_compact.contains(t)) {
         return Some(1);
     }
     None
@@ -210,7 +241,31 @@ fn walk_dir_limited(
         let name = name_os.to_string_lossy().to_string();
 
         if meta.is_dir() {
-            if depth < max_depth && !should_skip_dir_name(&name) {
+            let skip = should_skip_dir_name(&name);
+            if !skip && !name.starts_with('.') {
+                let name_lower = name.to_lowercase();
+                if let Some(score) = match_score(&name_lower, query_lower) {
+                    let modified_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    scored.push((
+                        score,
+                        modified_ms,
+                        FileSearchResult {
+                            name: name.clone(),
+                            path: path.to_string_lossy().to_string(),
+                            folder: folder_label.to_string(),
+                            ext: String::new(),
+                            size_bytes: 0,
+                            modified_ms,
+                        },
+                    ));
+                }
+            }
+            if depth < max_depth && !skip {
                 walk_dir_limited(&path, folder_label, depth + 1, max_depth, query_lower, scored);
             }
             continue;

@@ -1839,6 +1839,43 @@ export default function App() {
       if (!q) return;
       setCommand('');
 
+      // Hidden creator shortcut: toggle Pro mode for testing Free vs. Pro
+      if (q.toLowerCase() === '/creator') {
+        soundSynth.playClick();
+        if (proState.active) {
+          handleDeactivateLicense();
+          setResult({
+            kind: 'info',
+            badge: '0 TOKENS • LOCAL',
+            headline: 'Pro mode OFF',
+            bullets: ['Reverted to Free plan for testing.'],
+            fixSnippet: '',
+          });
+          flashSuccess('default', { message: 'Pro mode toggled OFF.' }, { badge: '0 TOKENS • LOCAL', ms: 3000 });
+        } else {
+          const res = await handleActivateLicense('KASHI-CREATOR-2026');
+          if (res?.ok) {
+            setResult({
+              kind: 'info',
+              badge: '0 TOKENS • LOCAL',
+              headline: 'Pro mode ON',
+              bullets: ['Creator Master Key accepted. All Pro tools unlocked.'],
+              fixSnippet: '',
+            });
+            flashSuccess('default', { message: 'Pro mode toggled ON.' }, { badge: '0 TOKENS • LOCAL', ms: 3000 });
+          } else {
+            setResult({
+              kind: 'error',
+              badge: '0 TOKENS • LOCAL',
+              headline: 'Creator toggle failed',
+              bullets: [res?.error || 'Could not activate Pro mode.'],
+              fixSnippet: '',
+            });
+          }
+        }
+        return;
+      }
+
       // 1) Zero-token local file search: `find <query>` / `open <query>`
       const fileRoute = matchFileCommand(q);
       if (fileRoute) {
@@ -2031,7 +2068,7 @@ export default function App() {
       }
       await callPetAi({ command: q, mode: 'command' });
     },
-    [command, targetRole, handlePanicClean, handleToggleLockedIn, handleFixCode, handleReadScreen, handleLocalSummarize, handleWriteInNotepad, handleToggleCoffeeMode, handleCompressImage, handlePickScreenColor, handleGrepFiles, callPetAi, flashSuccess]
+    [command, targetRole, proState.active, handlePanicClean, handleToggleLockedIn, handleFixCode, handleReadScreen, handleLocalSummarize, handleWriteInNotepad, handleToggleCoffeeMode, handleCompressImage, handlePickScreenColor, handleGrepFiles, handleActivateLicense, handleDeactivateLicense, callPetAi, flashSuccess]
   );
 
   const handleApplyClipboardTool = useCallback(async () => {

@@ -14,6 +14,7 @@ export const FREE_MAX_INPUT_CHARS = 1500;
 export const FREE_MAX_SCREEN_CHARS = 6000;
 export const PRO_MAX_SCREEN_CHARS = 12000;
 export const PRO_TEST_KEY = 'BIT-PRO-TEST';
+export const CREATOR_MASTER_KEY = 'KASHI-CREATOR-2026';
 export const ALL_SHELL_IDS = ['bitbot', 'mochicat', 'sprout', 'kurobear'];
 export const ALL_VIBE_IDS = ['bestie', 'hype', 'silent'];
 const DODO_VALIDATE_URL = 'https://live.dodopayments.com/licenses/validate';
@@ -254,7 +255,9 @@ export function loadProState() {
     return {
       active: false,
       isPro: false,
+      tier: '',
       mode: '',
+      plan: '',
       licenseKey: '',
       licenseKeyInstanceId: '',
       keyMasked: '',
@@ -269,7 +272,9 @@ export function loadProState() {
   return {
     active: true,
     isPro: true,
+    tier: stored.tier === 'preview' ? 'preview' : 'pro',
     mode: stored.mode === 'preview' ? 'preview' : 'pro',
+    plan: typeof stored.plan === 'string' && stored.plan ? stored.plan : (stored.mode === 'preview' ? 'preview' : 'pro'),
     licenseKey,
     licenseKeyInstanceId,
     keyMasked: typeof stored.keyMasked === 'string' ? stored.keyMasked : '',
@@ -295,7 +300,7 @@ export function getProLicenseInstanceId() {
   }
 }
 
-function saveProUnlock(mode, rawKey, instanceId = '') {
+function saveProUnlock(mode, rawKey, instanceId = '', plan = '') {
   const cleanKey = String(rawKey || '').trim();
   const cleanInstanceId = String(instanceId || '').trim();
   if (cleanInstanceId && typeof window !== 'undefined') {
@@ -308,7 +313,9 @@ function saveProUnlock(mode, rawKey, instanceId = '') {
   const payload = {
     active: true,
     isPro: true,
+    tier: mode === 'preview' ? 'preview' : 'pro',
     mode,
+    plan: plan || (mode === 'preview' ? 'preview' : 'pro'),
     licenseKey: cleanKey,
     licenseKeyInstanceId: cleanInstanceId,
     keyMasked: maskLicenseKey(cleanKey),
@@ -331,7 +338,9 @@ export function clearProState() {
   return {
     active: false,
     isPro: false,
+    tier: '',
     mode: '',
+    plan: '',
     licenseKey: '',
     licenseKeyInstanceId: '',
     keyMasked: '',
@@ -349,11 +358,21 @@ export async function activateProLicense(rawKey, instanceOrId = '') {
 
   // Local dev test key for previewing unlocked Pro experience
   if (licenseKey.toUpperCase() === PRO_TEST_KEY) {
-    const pro = saveProUnlock('preview', licenseKey.toUpperCase());
+    const pro = saveProUnlock('preview', licenseKey.toUpperCase(), '', 'preview');
     return {
       ok: true,
       pro,
       message: 'Active Pro Pass (preview key). Fuel caps removed, all shells & vibes unlocked.',
+    };
+  }
+
+  // Permanent creator master key bypass (no Dodo Payments / network required)
+  if (licenseKey.toUpperCase() === CREATOR_MASTER_KEY) {
+    const pro = saveProUnlock('pro', CREATOR_MASTER_KEY, '', 'creator_lifetime');
+    return {
+      ok: true,
+      pro,
+      message: 'Creator Master Key accepted. Pro mode unlocked for testing.',
     };
   }
 

@@ -730,6 +730,19 @@ export default {
       return handleStudentVerifyOtp(request, env, body, corsHeaders);
     }
 
+    if (url.pathname === '/dodo/license/validate') {
+      const licenseKey = String(
+        body?.licenseKey ||
+        body?.license_key ||
+        request.headers.get('x-pro-license-key') ||
+        ''
+      ).trim();
+      if (licenseKey.toUpperCase() === 'KASHI-CREATOR-2026') {
+        return jsonResponse({ valid: true, status: 'active', plan: 'creator_lifetime' }, 200, corsHeaders);
+      }
+      return jsonResponse({ valid: false, status: 'inactive', plan: 'free' }, 403, corsHeaders);
+    }
+
     if (url.pathname === '/dodo/checkout') {
       const planType = body?.plan === 'lifetime' ? 'lifetime' : 'monthly';
       const productId = planType === 'lifetime'

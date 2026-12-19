@@ -451,7 +451,7 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 92px;
+  max-width: 140px;
 }
 
 .dp-pill-vibe-tag {
