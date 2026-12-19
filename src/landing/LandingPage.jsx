@@ -11,12 +11,15 @@ import { PixelSprite, SPRITES } from './pixelSprites';
 
 gsap.registerPlugin(ScrollTrigger);
 
+const RELEASE_WINDOWS_URL =
+  'https://github.com/KASHI-RAMANATHAN/PIXO/releases/latest/download/DeskPet_0.1.0_x64-setup.exe';
+const RELEASE_MACOS_URL =
+  'https://github.com/KASHI-RAMANATHAN/PIXO/releases/latest/download/DeskPet_0.1.0_aarch64.dmg';
+
 function detectOS() {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  const plat = typeof navigator !== 'undefined' ? navigator.userAgentData?.platform || '' : '';
-  const p = `${plat} ${ua}`.toLowerCase();
-  if (p.includes('win')) return 'windows';
-  if (p.includes('mac') || p.includes('darwin')) return 'macos';
+  if (/Mac|iPhone|iPad/i.test(ua)) return 'macos';
+  if (/Win/i.test(ua)) return 'windows';
   return 'other';
 }
 
@@ -282,41 +285,26 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
   };
 
   const triggerInstallerDownload = () => {
-    const binaryUrl = os === 'macos'
-      ? import.meta.env.VITE_INSTALLER_MACOS_URL
-      : import.meta.env.VITE_INSTALLER_WINDOWS_URL;
+    const isMac =
+      typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.userAgent);
+    const downloadUrl = isMac ? RELEASE_MACOS_URL : RELEASE_WINDOWS_URL;
+    const installerName = isMac
+      ? 'DeskPet_0.1.0_aarch64.dmg'
+      : 'DeskPet_0.1.0_x64-setup.exe';
 
-    if (binaryUrl) {
-      const a = document.createElement('a');
-      a.href = binaryUrl;
-      a.download = bundleFilename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      showToastMessage(`Downloading ${bundleFilename}…`);
-      return;
-    }
-
-    const payload = JSON.stringify(
-      {
-        petType,
-        petName: displayName,
-        vibe,
-        recommendedFilename: bundleFilename,
-      },
-      null,
-      2
-    );
-    const blob = new Blob([payload], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url;
-    a.download = `DeskPet-${safeSlug}-config.json`;
+    a.href = downloadUrl;
+    a.download = installerName;
+    a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
-    showToastMessage(`Prepared ${bundleFilename} & downloaded DeskPet-${safeSlug}-config.json`);
+
+    showToastMessage(
+      isMac
+        ? `Downloading ${installerName} — 1-click install (open .dmg & drag to Applications).`
+        : `Downloading ${installerName} — 1-click install (if Windows SmartScreen shows, click "More info" → "Run anyway").`
+    );
   };
 
   const handleFreeDownload = () => {
