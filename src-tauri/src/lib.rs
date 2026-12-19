@@ -152,7 +152,6 @@ fn walk_dir_limited(
 /// Fast local filename search across ~/Downloads, ~/Desktop, and ~/Documents
 /// (max depth 3, skipping hidden entries, symlinks, and node_modules).
 /// Returns the top 4 matches sorted by relevance and most-recently-modified.
-#[tauri::command]
 pub fn search_user_files(query: String) -> Vec<FileSearchResult> {
     let query_lower = query.trim().to_lowercase();
     if query_lower.is_empty() || query_lower.len() > 160 {
@@ -198,7 +197,6 @@ fn validate_allowed_user_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 /// Safe fallback opener command when tauri-plugin-opener is unavailable.
-#[tauri::command]
 pub fn open_local_path(path: String) -> Result<(), String> {
     let safe_path = validate_allowed_user_path(&path)?;
     #[cfg(target_os = "macos")]
@@ -220,7 +218,6 @@ pub fn open_local_path(path: String) -> Result<(), String> {
 }
 
 /// Safe fallback reveal-in-folder command when tauri-plugin-opener is unavailable.
-#[tauri::command]
 pub fn reveal_local_path(path: String) -> Result<(), String> {
     let safe_path = validate_allowed_user_path(&path)?;
     #[cfg(target_os = "macos")]
@@ -321,7 +318,6 @@ fn resolve_safe_write_path(raw: &str) -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
-#[tauri::command]
 pub fn get_default_projects_dir() -> String {
     default_projects_root()
         .map(|p| p.to_string_lossy().to_string())
@@ -329,7 +325,6 @@ pub fn get_default_projects_dir() -> String {
 }
 
 /// Opens a project folder in VS Code and optionally focuses a file with `code -r`.
-#[tauri::command]
 pub fn open_in_vscode(folder_path: String, file_path: Option<String>) -> Result<String, String> {
     let safe_folder = resolve_safe_write_path(&folder_path)?;
     fs::create_dir_all(&safe_folder).map_err(|e| format!("Could not create folder: {}", e))?;
@@ -363,7 +358,6 @@ pub fn open_in_vscode(folder_path: String, file_path: Option<String>) -> Result<
 }
 
 /// Creates parent directories if missing and writes or appends a UTF-8 code chunk to disk.
-#[tauri::command]
 pub fn stream_write_file(file_path: String, content: String, append: bool) -> Result<usize, String> {
     use std::io::Write;
 
@@ -421,7 +415,6 @@ fn sanitize_note_filename(raw: &str) -> String {
 
 /// Saves generated plain text into `~/Desktop/DeskPet-Notes/<filename>.txt` and launches
 /// the OS native text editor (Notepad on Windows, TextEdit on macOS).
-#[tauri::command]
 pub fn open_text_in_editor(filename: String, content: String) -> Result<String, String> {
     let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
     let notes_dir = home.join("Desktop").join("DeskPet-Notes");
@@ -783,7 +776,6 @@ $out -join "`n"
 /// 2) Otherwise extracts text from a local .pdf/.txt/.md referenced in the active window title,
 ///    or reads visible foreground accessibility text (skipping password fields).
 /// 3) Normalizes whitespace and caps output at 6,000 characters.
-#[tauri::command]
 pub fn read_active_screen_text() -> ActiveScreenText {
     let clip_raw = read_clipboard_plain();
     let (clip_norm, clip_trunc) = normalize_plain_text(&clip_raw, MAX_SCREEN_TEXT_CHARS);
@@ -857,7 +849,6 @@ static KEEP_AWAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KEEP_AWAKE_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
 /// Prevents OS display/system sleep while active (`enabled = true`), or restores normal sleep.
-#[tauri::command]
 pub fn toggle_keep_awake(enabled: bool) -> Result<bool, String> {
     if let Ok(mut guard) = KEEP_AWAKE_CHILD.lock() {
         if let Some(mut child) = guard.take() {
@@ -935,7 +926,6 @@ fn is_supported_image_ext(path: &Path) -> bool {
 }
 
 /// Compresses an image inside Downloads/Desktop/Documents to `<name>-min.jpg` (80% JPEG quality).
-#[tauri::command]
 pub fn compress_image(path: String) -> Result<CompressImageResult, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -1037,7 +1027,6 @@ fn detect_call_app_label(hay_lower: &str) -> Option<&'static str> {
 }
 
 /// Checks if Zoom, Google Meet, Microsoft Teams, or Discord is active / in an audio session.
-#[tauri::command]
 pub fn check_call_active() -> CallStatus {
     let info = active_window::poll_active_app();
     let hay = format!("{} {}", info.process_name, info.window_title).to_lowercase();
@@ -1084,6 +1073,70 @@ pub fn start_os_superpowers(app: tauri::AppHandle) {
     vitals_engine::spawn_vitals_loop(app.clone());
     downloads_watchdog::spawn_downloads_watchdog(app);
 }
+
+/// Hosts Tauri command wrappers in a submodule so `#[tauri::command]` macro exports
+/// do not collide (E0255) with `pub` functions defined at the crate root.
+pub mod commands {
+    #[tauri::command]
+    pub fn search_user_files(query: String) -> Vec<super::FileSearchResult> {
+        super::search_user_files(query)
+    }
+
+    #[tauri::command]
+    pub fn open_local_path(path: String) -> Result<(), String> {
+        super::open_local_path(path)
+    }
+
+    #[tauri::command]
+    pub fn reveal_local_path(path: String) -> Result<(), String> {
+        super::reveal_local_path(path)
+    }
+
+    #[tauri::command]
+    pub fn get_default_projects_dir() -> String {
+        super::get_default_projects_dir()
+    }
+
+    #[tauri::command]
+    pub fn open_in_vscode(folder_path: String, file_path: Option<String>) -> Result<String, String> {
+        super::open_in_vscode(folder_path, file_path)
+    }
+
+    #[tauri::command]
+    pub fn stream_write_file(
+        file_path: String,
+        content: String,
+        append: bool,
+    ) -> Result<usize, String> {
+        super::stream_write_file(file_path, content, append)
+    }
+
+    #[tauri::command]
+    pub fn open_text_in_editor(filename: String, content: String) -> Result<String, String> {
+        super::open_text_in_editor(filename, content)
+    }
+
+    #[tauri::command]
+    pub fn read_active_screen_text() -> super::ActiveScreenText {
+        super::read_active_screen_text()
+    }
+
+    #[tauri::command]
+    pub fn toggle_keep_awake(enabled: bool) -> Result<bool, String> {
+        super::toggle_keep_awake(enabled)
+    }
+
+    #[tauri::command]
+    pub fn compress_image(path: String) -> Result<super::CompressImageResult, String> {
+        super::compress_image(path)
+    }
+
+    #[tauri::command]
+    pub fn check_call_active() -> super::CallStatus {
+        super::check_call_active()
+    }
+}
+
 
 
 

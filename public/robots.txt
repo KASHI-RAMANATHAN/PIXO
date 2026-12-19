@@ -1,0 +1,20 @@
+User-agent: *
+Allow: /
+
+# AI search & answer engine crawlers
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Googlebot
+Allow: /
+
+Sitemap: https://ais-pre-lklygacj5ylakmbbai5ig6-1024729626219.asia-southeast1.run.app/sitemap.xml

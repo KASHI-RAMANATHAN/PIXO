@@ -42,19 +42,40 @@ pub async fn pick_screen_color(window: WebviewWindow) -> Result<PickedColor, Str
         let monitor = Monitor::from_point(cx, cy)
             .map_err(|e| format!("Screen lookup failed at ({}, {}): {}", cx, cy, e))?;
 
-        let mon_x = monitor.x().unwrap_or(0);
-        let mon_y = monitor.y().unwrap_or(0);
-        let mon_w = monitor.width().unwrap_or(1).max(1);
-        let mon_h = monitor.height().unwrap_or(1).max(1);
+        let mon_x = monitor.x();
+        let mon_y = monitor.y();
+        let mon_w = monitor.width().max(1);
+        let mon_h = monitor.height().max(1);
+
+        let image = monitor
+            .capture_image()
+            .map_err(|e| format!("Could not capture pixel (check screen recording permission): {}", e))?;
+
+        let img_w = image.width();
+        let img_h = image.height();
+        if img_w == 0 || img_h == 0 {
+            return Err("Captured monitor image was empty.".to_string());
+        }
 
         let rel_x = (cx - mon_x).clamp(0, (mon_w - 1) as i32) as u32;
         let rel_y = (cy - mon_y).clamp(0, (mon_h - 1) as i32) as u32;
 
-        let region = monitor
-            .capture_region(rel_x, rel_y, 1, 1)
-            .map_err(|e| format!("Could not capture pixel (check screen recording permission): {}", e))?;
+        let px = if img_w != mon_w {
+            ((rel_x as f64 / mon_w as f64) * img_w as f64)
+                .floor()
+                .clamp(0.0, (img_w - 1) as f64) as u32
+        } else {
+            rel_x.min(img_w - 1)
+        };
+        let py = if img_h != mon_h {
+            ((rel_y as f64 / mon_h as f64) * img_h as f64)
+                .floor()
+                .clamp(0.0, (img_h - 1) as f64) as u32
+        } else {
+            rel_y.min(img_h - 1)
+        };
 
-        let pixel = region.get_pixel(0, 0).0;
+        let pixel = image.get_pixel(px, py).0;
         let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
         Ok(PickedColor {
             hex: format!("#{:02X}{:02X}{:02X}", r, g, b),
