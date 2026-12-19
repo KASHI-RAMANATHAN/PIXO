@@ -102,7 +102,7 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
   const petType = SPRITES[petConfig?.petType] ? petConfig.petType : 'bitbot';
   const vibe = petConfig?.vibe || 'bestie';
   const ext = selectedPlatform === 'macos' ? 'dmg' : 'exe';
-  const bundleFilename = `DeskPet-${safeSlug}-${petType}-${vibe}.${ext}`;
+  const bundleFilename = `PIXO-${safeSlug}-${petType}-${vibe}.${ext}`;
   const osLabel = selectedPlatform === 'macos' ? 'macOS .dmg' : 'Windows .exe';
 
   const pushPupil = (x, y) => setPupil((prev) => (prev.x === x && prev.y === y ? prev : { x, y }));
@@ -293,7 +293,8 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
 
   const triggerInstallerDownload = () => {
     const isMac = selectedPlatform === 'macos';
-    const downloadUrl = `${RELEASE_BASE_URL}${encodeURIComponent(downloadFilename)}`;
+    const assetFilename = isMac ? 'Pixo_0.1.0_aarch64.dmg' : 'Pixo_0.1.0_x64-setup.exe';
+    const downloadUrl = `${RELEASE_BASE_URL}app-v0.1.0/${assetFilename}`;
 
     const a = document.createElement('a');
     a.href = downloadUrl;

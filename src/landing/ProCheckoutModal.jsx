@@ -69,7 +69,7 @@ export default function ProCheckoutModal({
   const petName = petSummary?.petName || 'Bit';
   const petType = petSummary?.petType || 'bitbot';
   const vibe = petSummary?.vibe || 'bestie';
-  const filename = petSummary?.filename || 'DeskPet-Bit-bitbot-bestie.exe';
+  const filename = petSummary?.filename || 'PIXO-Bit-bitbot-bestie.exe';
 
   const handlePrepareDodoCheckout = async () => {
     if (isStudent && dodoState.url) {
