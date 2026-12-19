@@ -294,7 +294,7 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
   const triggerInstallerDownload = () => {
     const isMac = selectedPlatform === 'macos';
     const assetFilename = isMac ? 'Pixo_0.1.0_aarch64.dmg' : 'Pixo_0.1.0_x64-setup.exe';
-    const downloadUrl = `${RELEASE_BASE_URL}app-v0.1.0/${assetFilename}`;
+    const downloadUrl = `${RELEASE_BASE_URL}${assetFilename}`;
 
     const a = document.createElement('a');
     a.href = downloadUrl;
