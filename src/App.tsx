@@ -94,6 +94,7 @@ import {
   pollActiveApp,
   readActiveScreenText,
   readClipboardText,
+  readLocalDocument,
   revealPathViaOpener,
   runSafeMacro,
   sanitizeNoteFilename,
@@ -1845,8 +1846,8 @@ export default function App() {
         const searchRes = await searchUserFiles(fileRoute.query);
         const matches = searchRes.files as FileSearchResult[];
         const scopeNote = searchRes.simulated
-          ? 'Preview mock scanning ~/Downloads, ~/Desktop, and ~/Documents.'
-          : 'Scanned ~/Downloads, ~/Desktop, and ~/Documents (max depth 3).';
+          ? 'Preview mock scanning ~/Downloads, ~/Desktop, ~/Documents, and drives.'
+          : 'Scanned Downloads, Desktop, Documents, and available drives.';
         setResult({
           kind: 'files',
           badge: fileRoute.badge,
@@ -1858,6 +1859,50 @@ export default function App() {
           fixSnippet: '',
           files: matches,
         });
+
+        // Compound intent chaining: "find X and summarize/explain/read/open/compress it"
+        if (fileRoute.followUp && matches.length > 0) {
+          const action = fileRoute.followUp;
+          const first = matches[0];
+          if (action === 'open') {
+            await openPathViaOpener(first.path);
+          } else if (action === 'compress') {
+            await handleCompressImage(first.path);
+          } else {
+            const readable = matches.find((m) =>
+              ['pdf', 'docx', 'txt', 'md'].includes(String(m.ext || '').toLowerCase())
+            );
+            if (readable) {
+              const doc = await readLocalDocument(readable.path);
+              if (doc.ok && doc.text) {
+                const verbLabel =
+                  action === 'explain' ? 'Explain' : action === 'read' ? 'Read and summarize' : 'Summarize';
+                await callPetAi({
+                  command: `${verbLabel} this file: ${readable.name}`,
+                  contextText: `File: ${readable.name}\nPath: ${readable.path}\n\n${doc.text}`,
+                  mode: 'page_explain',
+                });
+              } else {
+                setResult({
+                  kind: 'error',
+                  badge: fileRoute.badge,
+                  headline: `Could not read ${readable.name}`,
+                  bullets: [doc.error || 'Text extraction failed for this file.'],
+                  fixSnippet: '',
+                });
+              }
+            } else {
+              setResult({
+                kind: 'info',
+                badge: fileRoute.badge,
+                headline: `Found ${first.name} but it is not a readable document`,
+                bullets: ['Readable formats: .pdf, .docx, .txt, .md'],
+                fixSnippet: '',
+                files: matches,
+              });
+            }
+          }
+        }
         flashSuccess(
           'default',
           {
@@ -2267,6 +2312,7 @@ export default function App() {
           {/* Unified hardware top menu bar matching the landing page */}
           <div className="dp-menubar">
             <div className="dp-menubar-left">
+              <img className="dp-menubar-logo" src="/PIXO.svg" alt="PIXO" width={18} height={18} />
               <span className="dp-led" />
               <span>{petConfig.petName.toUpperCase()}-OS</span>
             </div>
@@ -2293,7 +2339,10 @@ export default function App() {
           </div>
 
           <div className="dp-preview-info">
-            <div className="dp-preview-eyebrow">LIVE DESKTOP OVERLAY</div>
+            <div className="dp-preview-eyebrow">
+              <img src="/PIXO.svg" alt="PIXO" width={16} height={16} style={{ verticalAlign: 'middle', marginRight: 6, borderRadius: 3 }} />
+              LIVE DESKTOP OVERLAY
+            </div>
             <p className="dp-preview-title">{petConfig.petName}</p>
             <p className="dp-preview-sub">
               Click {petConfig.petName} or press <span className="dp-kbd">{typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.userAgent) ? 'Cmd' : 'Ctrl'}</span> + <span className="dp-kbd">Shift</span> + <span className="dp-kbd">P</span> for quick actions. Drag notes or links directly onto your pet to stash them.

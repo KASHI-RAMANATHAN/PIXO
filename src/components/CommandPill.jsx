@@ -181,6 +181,7 @@ export function CommandPill({
       {/* Dynamic header branded with user's chosen petName */}
       <div className="dp-pill-header">
         <div className="dp-pill-identity">
+          <img className="dp-pill-logo" src="/PIXO.svg" alt="PIXO" width={18} height={18} />
           <span className="dp-pill-name">{petConfig.petName}</span>
           <span className="dp-pill-vibe-tag">{petConfig.vibe}</span>
         </div>
@@ -1043,7 +1044,7 @@ export function CommandPill({
                       type="text"
                       value={licenseInput}
                       onChange={(e) => setLicenseInput(e.target.value)}
-                      placeholder="License key (or BIT-PRO-TEST)"
+                      placeholder="License key"
                       autoComplete="off"
                       spellCheck={false}
                     />

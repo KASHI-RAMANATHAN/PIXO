@@ -443,6 +443,27 @@ export async function searchUserFiles(query) {
   return { files, simulated: true };
 }
 
+const PREVIEW_DOCUMENT_TEXT = [
+  'Sample document preview text.',
+  'This local file reader runs natively via Rust in the desktop build.',
+  'It extracts text from .pdf, .docx, .txt, and .md files so Pixo can summarize or explain them.',
+].join('\n');
+
+export async function readLocalDocument(filePath) {
+  const target = String(filePath || '').trim();
+  if (!target) return { ok: false, text: '', error: 'Missing file path.' };
+  const invoke = getInvoke();
+  if (!invoke) {
+    return { ok: true, simulated: true, text: PREVIEW_DOCUMENT_TEXT, error: '' };
+  }
+  try {
+    const text = await invoke('read_local_document', { path: target });
+    return { ok: true, simulated: false, text: typeof text === 'string' ? text : '', error: '' };
+  } catch (err) {
+    return { ok: false, simulated: false, text: '', error: String(err || 'Could not read file.') };
+  }
+}
+
 export async function openPathViaOpener(filePath) {
   const target = String(filePath || '').trim();
   if (!target) return { ok: false, simulated: false, error: 'Missing path.' };

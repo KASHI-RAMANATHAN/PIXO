@@ -2418,3 +2418,13 @@
   }
 }
 
+
+/* PIXO logo + OS download toggle */
+.brand__logo { display: inline-block; vertical-align: middle; border-radius: 5px; }
+.hero__brand { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+.hero__logo { border-radius: 12px; }
+.hero__brand-name { font-weight: 800; letter-spacing: 0.12em; font-size: 20px; }
+.os-toggle { display: inline-flex; gap: 6px; margin-bottom: 8px; padding: 3px; border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; }
+.os-toggle__btn { background: transparent; border: 0; color: inherit; opacity: 0.65; padding: 5px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+.os-toggle__btn--active { background: rgba(184,255,59,0.16); color: #B8FF3B; opacity: 1; }
+.dp-pill-logo { display: inline-block; vertical-align: middle; border-radius: 4px; margin-right: 6px; }

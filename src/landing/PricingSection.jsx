@@ -21,6 +21,8 @@ const PRO_SPECS = [
 export default function PricingSection({
   displayName = 'Bit',
   ext = 'exe',
+  selectedPlatform = 'windows',
+  onSelectPlatform,
   onDownloadFree,
   onOpenProCheckout,
   onOpenStudentCheckout,
@@ -54,6 +56,24 @@ export default function PricingSection({
             ))}
           </ul>
           <div className="pricing-card__foot">
+            <div className="os-toggle" role="group" aria-label="Choose download platform">
+              <button
+                type="button"
+                className={`os-toggle__btn ${selectedPlatform !== 'macos' ? 'os-toggle__btn--active' : ''}`}
+                aria-pressed={selectedPlatform !== 'macos'}
+                onClick={() => onSelectPlatform?.('windows')}
+              >
+                Windows (.exe)
+              </button>
+              <button
+                type="button"
+                className={`os-toggle__btn ${selectedPlatform === 'macos' ? 'os-toggle__btn--active' : ''}`}
+                aria-pressed={selectedPlatform === 'macos'}
+                onClick={() => onSelectPlatform?.('macos')}
+              >
+                macOS (.dmg)
+              </button>
+            </div>
             <button type="button" className="dl-modal__btn" onClick={onDownloadFree}>
               Download {displayName}.{ext} (Free)
             </button>

@@ -362,6 +362,7 @@ export function PetCanvas({
         {/* Top Viewport HUD */}
         <div className={`stage-hud ${lampOff ? 'is-dark' : ''}`}>
           <div className="stage-identity">
+            <img className="stage-logo" src="/PIXO.svg" alt="PIXO" width={20} height={20} />
             <span className="stage-name">{pet.name}</span>
             <span className="stage-state-label">{getStateLabel(renderState)}</span>
           </div>

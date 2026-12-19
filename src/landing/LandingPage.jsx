@@ -11,10 +11,8 @@ import { PixelSprite, SPRITES } from './pixelSprites';
 
 gsap.registerPlugin(ScrollTrigger);
 
-const RELEASE_WINDOWS_URL =
-  'https://github.com/KASHI-RAMANATHAN/PIXO/releases/latest/download/pixo_x64-setup.exe';
-const RELEASE_MACOS_URL =
-  'https://github.com/KASHI-RAMANATHAN/PIXO/releases/latest/download/pixo_aarch64.dmg';
+const RELEASE_BASE_URL =
+  'https://github.com/KASHI-RAMANATHAN/PIXO/releases/latest/download/';
 
 function detectOS() {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
@@ -103,9 +101,9 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
   const safeSlug = buildSafeSlug(displayName);
   const petType = SPRITES[petConfig?.petType] ? petConfig.petType : 'bitbot';
   const vibe = petConfig?.vibe || 'bestie';
-  const ext = os === 'macos' ? 'dmg' : 'exe';
+  const ext = selectedPlatform === 'macos' ? 'dmg' : 'exe';
   const bundleFilename = `DeskPet-${safeSlug}-${petType}-${vibe}.${ext}`;
-  const osLabel = os === 'macos' ? 'macOS .dmg' : os === 'windows' ? 'Windows .exe' : 'Windows .exe / macOS .dmg';
+  const osLabel = selectedPlatform === 'macos' ? 'macOS .dmg' : 'Windows .exe';
 
   const pushPupil = (x, y) => setPupil((prev) => (prev.x === x && prev.y === y ? prev : { x, y }));
 
@@ -295,7 +293,7 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
 
   const triggerInstallerDownload = () => {
     const isMac = selectedPlatform === 'macos';
-    const downloadUrl = isMac ? RELEASE_MACOS_URL : RELEASE_WINDOWS_URL;
+    const downloadUrl = `${RELEASE_BASE_URL}${encodeURIComponent(downloadFilename)}`;
 
     const a = document.createElement('a');
     a.href = downloadUrl;
@@ -330,8 +328,9 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
       <div className="page">
         <header className="topbar">
           <div className="brand">
+            <img className="brand__logo" src="/PIXO.svg" alt="PIXO" width={24} height={24} />
             <span className="brand__led" />
-            {displayName.toUpperCase()}
+            PIXO
           </div>
           <div className="topbar__meta">
             <nav className="topbar__nav" aria-label="Primary links">
@@ -374,6 +373,10 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
 
         <main>
           <section className="hero">
+            <div className="hero__brand">
+              <img className="hero__logo" src="/PIXO.svg" alt="PIXO" width={72} height={72} />
+              <span className="hero__brand-name">PIXO</span>
+            </div>
             <div className="pill">
               <span className="pill__dot" />
               <b>v1.0</b> • 6.2 MB NATIVE BINARY • ZERO CLOUD BLOAT
@@ -515,6 +518,8 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
           <PricingSection
             displayName={displayName}
             ext={ext}
+            selectedPlatform={selectedPlatform}
+            onSelectPlatform={setSelectedPlatform}
             onDownloadFree={handleFreeDownload}
             onOpenProCheckout={() => {
               setStudentSession(null);

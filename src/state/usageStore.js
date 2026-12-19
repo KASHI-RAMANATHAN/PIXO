@@ -403,7 +403,7 @@ export async function activateProLicense(rawKey, instanceOrId = '') {
   } catch {
     return {
       ok: false,
-      error: 'Could not reach Dodo Payments. Check your connection or try BIT-PRO-TEST in preview.',
+      error: 'Could not reach Dodo Payments. Check your connection and try again.',
     };
   }
 }

@@ -142,6 +142,23 @@ export function matchLocalCommand(rawInput) {
  * Parses `find <query>` or `open <query>` into a zero-token local file search route.
  * Skips bare URLs/mailto URIs on `open` so explicit links aren't treated as filenames.
  */
+const FOLLOWUP_CONJUNCTION_RE =
+  /(?:\s+and\s+|\s+then\s+|,\s*)(summarize|explain|read|open|compress|review)\b/i;
+
+/**
+ * Splits compound prompts like "find X and summarize it" into the clean file query
+ * and the follow-up action verb. Returns { cleanQuery, followUp }.
+ */
+export function splitCompoundFileQuery(rawQuery) {
+  const query = String(rawQuery || '').trim();
+  if (!query) return { cleanQuery: '', followUp: '' };
+  const match = query.match(FOLLOWUP_CONJUNCTION_RE);
+  if (!match) return { cleanQuery: query, followUp: '' };
+  const cleanQuery = query.slice(0, match.index).trim();
+  if (!cleanQuery) return { cleanQuery: query, followUp: '' };
+  return { cleanQuery, followUp: match[1].toLowerCase() };
+}
+
 export function matchFileCommand(rawInput) {
   const trimmed = String(rawInput || '').trim();
   if (!trimmed) return null;
@@ -150,14 +167,17 @@ export function matchFileCommand(rawInput) {
   if (!match) return null;
 
   const verb = match[1].toLowerCase();
-  const query = match[2].trim();
-  if (!query) return null;
-  if (verb === 'open' && /^(https?:\/\/|mailto:)/i.test(query)) return null;
+  const rawQuery = match[2].trim();
+  if (!rawQuery) return null;
+  if (verb === 'open' && /^(https?:\/\/|mailto:)/i.test(rawQuery)) return null;
+
+  const { cleanQuery, followUp } = splitCompoundFileQuery(rawQuery);
 
   return {
     id: 'file_search',
     verb,
-    query,
+    query: cleanQuery,
+    followUp,
     badge: '0 TOKENS • LOCAL',
   };
 }

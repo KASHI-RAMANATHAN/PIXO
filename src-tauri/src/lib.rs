@@ -14,6 +14,8 @@ mod pet_tools;
 pub mod vitals_engine;
 
 const MAX_SEARCH_DEPTH: usize = 3;
+const SECONDARY_DRIVE_DEPTH: usize = 4;
+const EXPLICIT_DRIVE_DEPTH: usize = 5;
 const MAX_RESULTS: usize = 4;
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,7 +36,7 @@ fn user_home_dir() -> Option<PathBuf> {
     return std::env::var_os("HOME").map(PathBuf::from);
 }
 
-fn search_roots() -> Vec<(&'static str, PathBuf)> {
+fn search_roots() -> Vec<(String, PathBuf)> {
     let Some(home) = user_home_dir() else {
         return Vec::new();
     };
@@ -46,16 +48,113 @@ fn search_roots() -> Vec<(&'static str, PathBuf)> {
     candidates
         .into_iter()
         .filter(|(_, p)| p.is_dir())
+        .map(|(label, path)| (label.to_string(), path))
         .collect()
 }
 
 fn should_skip_dir_name(name: &str) -> bool {
-    name.starts_with('.') || name.eq_ignore_ascii_case("node_modules")
+    if name.starts_with('.') {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "node_modules"
+            | ".git"
+            | "windows"
+            | "program files"
+            | "program files (x86)"
+            | "$recycle.bin"
+            | "system volume information"
+            | "recovery"
+            | "perflogs"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn secondary_drive_roots() -> Vec<(String, PathBuf)> {
+    let home_drive = user_home_dir()
+        .and_then(|h| h.to_string_lossy().chars().next())
+        .map(|c| c.to_ascii_uppercase());
+    let mut roots = Vec::new();
+    for letter in b'D'..=b'Z' {
+        let ch = letter as char;
+        if Some(ch) == home_drive {
+            continue;
+        }
+        let root = PathBuf::from(format!("{}:\\", ch));
+        if root.is_dir() {
+            roots.push((format!("{}:", ch), root));
+        }
+    }
+    roots
+}
+
+/// Extracts an explicit drive/volume mention (e.g. "in D", "D:", "New Volume D")
+/// from the query and returns the remaining clean filename query.
+fn parse_drive_query(query_lower: &str) -> (Option<char>, String) {
+    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+    let mut drive: Option<char> = None;
+    let mut remove: Vec<usize> = Vec::new();
+
+    // Pattern 1: "d:" / "d:\" / "d:/"
+    for (i, tok) in tokens.iter().enumerate() {
+        let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | '(' | ')'));
+        if t.len() >= 2 && t.chars().nth(1) == Some(':') {
+            if let Some(ch) = t.chars().next() {
+                if ch.is_ascii_alphabetic() {
+                    drive = Some(ch.to_ascii_uppercase());
+                    remove.push(i);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Pattern 2: single drive letter after in/on/drive/volume/from/inside
+    if drive.is_none() {
+        for i in 0..tokens.len() {
+            let t = tokens[i].trim_matches(|c: char| matches!(c, ':' | ',' | '.' | '"' | '\''));
+            if t.len() == 1 {
+                let ch = t.chars().next().unwrap();
+                if ch.is_ascii_alphabetic() {
+                    let prev = if i > 0 {
+                        tokens[i - 1].trim_matches(|c: char| matches!(c, ',' | '.'))
+                    } else {
+                        ""
+                    };
+                    if matches!(prev, "in" | "on" | "drive" | "volume" | "from" | "inside") {
+                        drive = Some(ch.to_ascii_uppercase());
+                        remove.push(i);
+                        if matches!(prev, "drive" | "volume") {
+                            remove.push(i - 1);
+                            if prev == "volume" && i >= 2 && tokens[i - 2] == "new" {
+                                remove.push(i - 2);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if drive.is_none() {
+        return (None, query_lower.to_string());
+    }
+
+    let cleaned = tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !remove.contains(i))
+        .map(|(_, t)| *t)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (drive, cleaned)
 }
 
 fn match_score(file_name_lower: &str, query_lower: &str) -> Option<u8> {
     if query_lower.is_empty() {
-        return None;
+        return Some(1);
     }
     if file_name_lower == query_lower {
         return Some(4);
@@ -85,10 +184,11 @@ fn walk_dir_limited(
     dir: &Path,
     folder_label: &str,
     depth: usize,
+    max_depth: usize,
     query_lower: &str,
     scored: &mut Vec<(u8, u64, FileSearchResult)>,
 ) {
-    if depth > MAX_SEARCH_DEPTH {
+    if depth > max_depth {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -110,8 +210,8 @@ fn walk_dir_limited(
         let name = name_os.to_string_lossy().to_string();
 
         if meta.is_dir() {
-            if depth < MAX_SEARCH_DEPTH && !should_skip_dir_name(&name) {
-                walk_dir_limited(&path, folder_label, depth + 1, query_lower, scored);
+            if depth < max_depth && !should_skip_dir_name(&name) {
+                walk_dir_limited(&path, folder_label, depth + 1, max_depth, query_lower, scored);
             }
             continue;
         }
@@ -154,14 +254,42 @@ fn walk_dir_limited(
 /// (max depth 3, skipping hidden entries, symlinks, and node_modules).
 /// Returns the top 4 matches sorted by relevance and most-recently-modified.
 pub fn search_user_files(query: String) -> Vec<FileSearchResult> {
-    let query_lower = query.trim().to_lowercase();
-    if query_lower.is_empty() || query_lower.len() > 160 {
+    let raw_lower = query.trim().to_lowercase();
+    if raw_lower.is_empty() || raw_lower.len() > 160 {
         return Vec::new();
     }
 
+    let (drive_opt, clean_query) = parse_drive_query(&raw_lower);
+    let query_lower = clean_query.trim().to_string();
+
     let mut scored: Vec<(u8, u64, FileSearchResult)> = Vec::new();
-    for (label, root) in search_roots() {
-        walk_dir_limited(&root, label, 1, &query_lower, &mut scored);
+    if let Some(letter) = drive_opt {
+        #[cfg(target_os = "windows")]
+        {
+            let root = PathBuf::from(format!("{}:\\", letter));
+            if root.is_dir() {
+                walk_dir_limited(
+                    &root,
+                    &format!("{}:", letter),
+                    1,
+                    EXPLICIT_DRIVE_DEPTH,
+                    &query_lower,
+                    &mut scored,
+                );
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = letter;
+        }
+    } else {
+        for (label, root) in search_roots() {
+            walk_dir_limited(&root, &label, 1, MAX_SEARCH_DEPTH, &query_lower, &mut scored);
+        }
+        #[cfg(target_os = "windows")]
+        for (label, root) in secondary_drive_roots() {
+            walk_dir_limited(&root, &label, 1, SECONDARY_DRIVE_DEPTH, &query_lower, &mut scored);
+        }
     }
 
     scored.sort_by(|a, b| {
@@ -185,14 +313,37 @@ fn validate_allowed_user_path(raw: &str) -> Result<PathBuf, String> {
     let target = PathBuf::from(trimmed);
     let canon_target = fs::canonicalize(&target).map_err(|_| "File not found.".to_string())?;
 
-    let allowed = search_roots().into_iter().any(|(_, root)| {
+    let in_user_folders = search_roots().into_iter().any(|(_, root)| {
         fs::canonicalize(&root)
             .map(|canon_root| canon_target.starts_with(&canon_root))
             .unwrap_or(false)
     });
 
-    if !allowed {
-        return Err("Access restricted to Downloads, Desktop, and Documents.".to_string());
+    #[cfg(target_os = "windows")]
+    let on_user_drive = {
+        let text = canon_target.to_string_lossy().to_lowercase();
+        let bytes = text.as_bytes();
+        let has_drive_prefix = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        let in_system_dir = text.split(['\\', '/']).any(|seg| {
+            matches!(
+                seg,
+                "windows"
+                    | "program files"
+                    | "program files (x86)"
+                    | "$recycle.bin"
+                    | "system volume information"
+            )
+        });
+        has_drive_prefix && !in_system_dir
+    };
+    #[cfg(not(target_os = "windows"))]
+    let on_user_drive = false;
+
+    if !in_user_folders && !on_user_drive {
+        return Err("Access restricted to user folders and local drives.".to_string());
     }
     Ok(canon_target)
 }
@@ -690,6 +841,85 @@ fn extract_pdf_plain_text(path: &Path) -> (String, bool) {
         }
     }
     (extracted, is_multi)
+}
+
+/// Strips WordprocessingML tags from `.docx` `word/document.xml` into plain text.
+fn strip_docx_xml(xml: &str) -> String {
+    let with_breaks = xml
+        .replace("</w:p>", "\n")
+        .replace("<w:br/>", "\n")
+        .replace("<w:tab/>", " ");
+    let mut out = String::with_capacity(with_breaks.len());
+    let mut in_tag = false;
+    for ch in with_breaks.chars() {
+        if ch == '<' {
+            in_tag = true;
+        } else if ch == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(ch);
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_docx_plain_text(path: &Path) -> String {
+    // Try `unzip -p` first, then Windows/macOS `tar -xOf` (bsdtar handles zip).
+    let attempts: [( &str, Vec<&str> ); 2] = [
+        ("unzip", vec!["-p"]),
+        ("tar", vec!["-xOf"]),
+    ];
+    for (cmd, args) in attempts {
+        let mut command = Command::new(cmd);
+        command.args(&args).arg(path).arg("word/document.xml");
+        if let Ok(out) = command.output() {
+            if out.status.success() {
+                let xml = String::from_utf8_lossy(&out.stdout);
+                let text = strip_docx_xml(&xml);
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Reads plain text from a local `.pdf`, `.docx`, `.txt`, or `.md` file
+/// (used by compound commands such as `find X and summarize it`).
+pub fn read_local_document(path: String) -> Result<String, String> {
+    let safe_path = validate_allowed_user_path(&path)?;
+    if !safe_path.is_file() {
+        return Err("File not found.".to_string());
+    }
+    let ext = safe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let raw = match ext.as_str() {
+        "pdf" => extract_pdf_plain_text(&safe_path).0,
+        "docx" => extract_docx_plain_text(&safe_path),
+        "txt" | "md" | "markdown" => {
+            let bytes = fs::read(&safe_path).unwrap_or_default();
+            let capped = if bytes.len() > 512 * 1024 {
+                &bytes[..512 * 1024]
+            } else {
+                &bytes[..]
+            };
+            String::from_utf8_lossy(capped).to_string()
+        }
+        _ => return Err("Only .pdf, .docx, .txt, and .md files can be read.".to_string()),
+    };
+    let (normalized, _truncated) = normalize_plain_text(&raw, MAX_SCREEN_TEXT_CHARS);
+    if normalized.is_empty() {
+        return Err("Could not extract text from this file.".to_string());
+    }
+    Ok(normalized)
 }
 
 fn read_accessibility_text_os() -> String {
@@ -1209,6 +1439,11 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub fn read_local_document(path: String) -> Result<String, String> {
+        super::read_local_document(path)
+    }
+
+    #[tauri::command]
     pub fn open_local_path(path: String) -> Result<(), String> {
         super::open_local_path(path)
     }
@@ -1383,6 +1618,7 @@ pub fn run() {
             commands::run_safe_macro,
             commands::read_clipboard_text,
             commands::search_user_files,
+            commands::read_local_document,
             commands::open_local_path,
             commands::reveal_local_path,
             commands::get_default_projects_dir,
