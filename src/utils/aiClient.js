@@ -238,7 +238,7 @@ async function runByokJsonCompletion({ byok, taskType, systemInstruction, userPr
   }
 }
 
-async function callProxyRoute(routePath, body, byokOverride) {
+async function callProxyRoute(routePath, body, byokOverride, signal = null) {
   if (isOffline()) {
     throw createOfflineError(body?.vibe, body?.petName);
   }
@@ -266,6 +266,7 @@ async function callProxyRoute(routePath, body, byokOverride) {
         ...(proLicenseKey ? { proLicenseKey, licenseKey: proLicenseKey } : {}),
         ...(proLicenseInstanceId ? { licenseKeyInstanceId: proLicenseInstanceId } : {}),
       }),
+      signal,
     });
   } catch (err) {
     if (isNetworkFailure(err)) {
@@ -598,4 +599,103 @@ export async function runBuildFile({
     { idea, filePath, purpose, allFiles, petName, vibe, taskType: 'build', model },
     byok
   );
+}
+
+export async function runAiPlan({ prompt, context = '', petName = 'Bit', vibe = 'bestie', signal = null }) {
+  if (isOffline()) {
+    throw createOfflineError(vibe, petName);
+  }
+  const proLicenseKey = getProLicenseKey();
+  const proLicenseInstanceId = getProLicenseInstanceId();
+  const headers = { 'Content-Type': 'application/json' };
+  if (proLicenseKey) headers['x-pro-license-key'] = proLicenseKey;
+  if (proLicenseInstanceId) headers['x-pro-license-instance-id'] = proLicenseInstanceId;
+  const url = resolveProxyUrl('/ai/plan');
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt,
+        context,
+        petName,
+        vibe,
+        ...(proLicenseKey ? { proLicenseKey, licenseKey: proLicenseKey } : {}),
+        ...(proLicenseInstanceId ? { licenseKeyInstanceId: proLicenseInstanceId } : {}),
+      }),
+      signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error('Planner timed out.');
+      timeoutErr.name = 'AbortError';
+      throw timeoutErr;
+    }
+    if (isNetworkFailure(err)) throw createOfflineError(vibe, petName);
+    throw err;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(typeof data?.error === 'string' ? data.error : 'Could not plan that request.');
+    err.status = res.status;
+    throw err;
+  }
+  const steps = Array.isArray(data?.steps) ? data.steps : [];
+  return {
+    steps,
+    finalInstruction: typeof data?.finalInstruction === 'string' && data.finalInstruction.trim()
+      ? data.finalInstruction.trim()
+      : prompt,
+  };
+}
+
+export async function runAiRoute({ prompt, context = '', petName = 'Bit', vibe = 'bestie', signal = null }) {
+  if (isOffline()) {
+    throw createOfflineError(vibe, petName);
+  }
+  const proLicenseKey = getProLicenseKey();
+  const proLicenseInstanceId = getProLicenseInstanceId();
+  const headers = { 'Content-Type': 'application/json' };
+  if (proLicenseKey) headers['x-pro-license-key'] = proLicenseKey;
+  if (proLicenseInstanceId) headers['x-pro-license-instance-id'] = proLicenseInstanceId;
+  const url = resolveProxyUrl('/ai/route');
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt,
+        context,
+        petName,
+        vibe,
+        ...(proLicenseKey ? { proLicenseKey, licenseKey: proLicenseKey } : {}),
+        ...(proLicenseInstanceId ? { licenseKeyInstanceId: proLicenseInstanceId } : {}),
+      }),
+      signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error('Router timed out.');
+      timeoutErr.name = 'AbortError';
+      throw timeoutErr;
+    }
+    if (isNetworkFailure(err)) throw createOfflineError(vibe, petName);
+    throw err;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(typeof data?.error === 'string' ? data.error : 'Could not route that request.');
+    err.status = res.status;
+    throw err;
+  }
+  return {
+    type: data?.type === 'plan' ? 'plan' : 'answer',
+    reply: typeof data?.reply === 'string' ? data.reply : '',
+    steps: Array.isArray(data?.steps) ? data.steps : [],
+    followUpPrompt: typeof data?.followUpPrompt === 'string' && data.followUpPrompt.trim()
+      ? data.followUpPrompt.trim()
+      : prompt,
+  };
 }

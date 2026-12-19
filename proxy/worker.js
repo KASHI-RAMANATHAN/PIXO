@@ -680,6 +680,231 @@ function buildRouteInstructions(pathname, body) {
   };
 }
 
+async function handleAiPlan(request, env, body, corsHeaders) {
+  const prompt = String(body?.prompt || '').trim().slice(0, 1000);
+  const context = String(body?.context || '').trim().slice(0, 12000);
+  if (!prompt) {
+    return jsonResponse({ error: 'Missing prompt.' }, 400, corsHeaders);
+  }
+
+  const systemInstruction = [
+    'You are a tool planner for a desktop pet assistant.',
+    'Map the user request into an ordered list of executable steps.',
+    'Allowed tools: find_file, open_path, read_file, read_screen, summarize, chat.',
+    'Return strictly valid JSON with keys: steps (array of { tool, arg }), finalInstruction (string).',
+    'Use find_file to locate files by name, open_path to open a file/folder, read_file to extract text from a file, read_screen to read the active screen/document, summarize to summarize gathered text, and chat for direct answers.',
+    'Chain steps when needed: find_file -> read_file -> summarize/chat.',
+    'For a simple conversational question, return one chat step.',
+    'Keep args short and concrete.',
+  ].join('\n');
+  const userPrompt = `User request: ${prompt}\nContext: ${context || '(none)'}`;
+
+  const geminiKey = String(env?.GEMINI_API_KEY || '').trim();
+  const openrouterKey = String(env?.OPENROUTER_API_KEY || '').trim();
+  const allowedTools = new Set(['find_file', 'open_path', 'read_file', 'read_screen', 'summarize', 'chat']);
+
+  async function tryGemini() {
+    if (!geminiKey) throw new Error('No Gemini key');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKey },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 800, temperature: 0.2 },
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`Gemini ${res.status}`);
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts;
+      const text = Array.isArray(parts) ? parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('') : '';
+      if (!text.trim()) throw new Error('Empty Gemini response');
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function tryOpenRouter() {
+    if (!openrouterKey) throw new Error('No OpenRouter key');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${openrouterKey}`, 'X-Title': 'Pixo Planner' },
+        body: JSON.stringify({
+          model: 'openrouter/free',
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userPrompt },
+          ],
+          response_format: { type: 'json_object' },
+          max_tokens: 800,
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`OpenRouter ${res.status}`);
+      const data = await res.json();
+      const text = String(data?.choices?.[0]?.message?.content || '').trim();
+      if (!text) throw new Error('Empty OpenRouter response');
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  let rawText = '';
+  try {
+    rawText = await tryGemini();
+  } catch {
+    try {
+      rawText = await tryOpenRouter();
+    } catch {
+      rawText = '';
+    }
+  }
+
+  const parsed = rawText ? parseJsonSafe(rawText) : null;
+  const steps = Array.isArray(parsed?.steps)
+    ? parsed.steps.map((s) => ({
+        tool: allowedTools.has(String(s?.tool || '').trim()) ? String(s.tool).trim() : 'chat',
+        arg: String(s?.arg || '').trim().slice(0, 500),
+      }))
+    : [{ tool: 'chat', arg: prompt }];
+  if (steps.length === 0) steps.push({ tool: 'chat', arg: prompt });
+  const finalInstruction =
+    typeof parsed?.finalInstruction === 'string' && parsed.finalInstruction.trim()
+      ? parsed.finalInstruction.trim().slice(0, 500)
+      : prompt;
+
+  return jsonResponse({ steps, finalInstruction }, 200, corsHeaders);
+}
+
+async function handleAiRoute(request, env, body, corsHeaders) {
+  const prompt = String(body?.prompt || '').trim().slice(0, 1000);
+  const context = String(body?.context || '').trim().slice(0, 12000);
+  if (!prompt) {
+    return jsonResponse({ error: 'Missing prompt.' }, 400, corsHeaders);
+  }
+
+  const systemInstruction = [
+    'You are a smart router for a desktop pet assistant.',
+    'Return only valid JSON.',
+    'If the request can be answered directly, return: { "type": "answer", "reply": "..." }.',
+    'If the request needs local files or screen data first, return: { "type": "plan", "steps": [ { "tool": "find_file" | "open_path" | "read_file" | "read_screen", "arg": "..." } ], "followUpPrompt": "..." }.',
+    'Use plan only when local file or screen data is required.',
+    'For normal questions or chat, answer directly in one call.',
+    'followUpPrompt should state what to do with gathered data.',
+    'Keep replies concise.',
+  ].join('\n');
+  const userPrompt = `User request: ${prompt}\nContext: ${context || '(none)'}`;
+
+  const geminiKey = String(env?.GEMINI_API_KEY || '').trim();
+  const openrouterKey = String(env?.OPENROUTER_API_KEY || '').trim();
+  const allowedTools = new Set(['find_file', 'open_path', 'read_file', 'read_screen']);
+
+  async function tryGemini(model) {
+    if (!geminiKey) throw new Error('No Gemini key');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKey },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 700, temperature: 0.2 },
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`Gemini ${res.status}`);
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts;
+      const text = Array.isArray(parts) ? parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('') : '';
+      if (!text.trim()) throw new Error('Empty Gemini response');
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function tryOpenRouter() {
+    if (!openrouterKey) throw new Error('No OpenRouter key');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${openrouterKey}`, 'X-Title': 'Pixo Router' },
+        body: JSON.stringify({
+          model: 'openrouter/free',
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userPrompt },
+          ],
+          response_format: { type: 'json_object' },
+          max_tokens: 700,
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`OpenRouter ${res.status}`);
+      const data = await res.json();
+      const text = String(data?.choices?.[0]?.message?.content || '').trim();
+      if (!text) throw new Error('Empty OpenRouter response');
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  let rawText = '';
+  try {
+    rawText = await tryGemini('gemini-3.5-flash-lite');
+  } catch {
+    try {
+      rawText = await tryGemini('gemini-3.8-flash');
+    } catch {
+      try {
+        rawText = await tryOpenRouter();
+      } catch {
+        rawText = '';
+      }
+    }
+  }
+
+  const parsed = rawText ? parseJsonSafe(rawText) : null;
+  const type = parsed?.type === 'plan' ? 'plan' : 'answer';
+
+  if (type === 'answer') {
+    const reply = typeof parsed?.reply === 'string' && parsed.reply.trim()
+      ? parsed.reply.trim()
+      : 'I could not generate a reply right now.';
+    return jsonResponse({ type: 'answer', reply }, 200, corsHeaders);
+  }
+
+  const steps = Array.isArray(parsed?.steps)
+    ? parsed.steps.map((s) => ({
+        tool: allowedTools.has(String(s?.tool || '').trim()) ? String(s.tool).trim() : 'read_screen',
+        arg: String(s?.arg || '').trim().slice(0, 500),
+      }))
+    : [];
+  const followUpPrompt = typeof parsed?.followUpPrompt === 'string' && parsed.followUpPrompt.trim()
+    ? parsed.followUpPrompt.trim().slice(0, 500)
+    : prompt;
+
+  if (steps.length === 0) {
+    return jsonResponse({ type: 'answer', reply: 'I could not plan that request.' }, 200, corsHeaders);
+  }
+
+  return jsonResponse({ type: 'plan', steps, followUpPrompt }, 200, corsHeaders);
+}
+
 export default {
   async fetch(request, env) {
     const corsHeaders = buildCorsHeaders(request, env);
@@ -728,6 +953,14 @@ export default {
 
     if (url.pathname === '/student/verify-otp') {
       return handleStudentVerifyOtp(request, env, body, corsHeaders);
+    }
+
+    if (url.pathname === '/ai/plan') {
+      return handleAiPlan(request, env, body, corsHeaders);
+    }
+
+    if (url.pathname === '/ai/route') {
+      return handleAiRoute(request, env, body, corsHeaders);
     }
 
     if (url.pathname === '/dodo/license/validate') {

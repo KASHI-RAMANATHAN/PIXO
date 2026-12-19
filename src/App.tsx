@@ -31,7 +31,7 @@ import {
   openViaOpener,
 } from './utils/localRouter';
 import { detectClipboardTool } from './utils/clipboardTools';
-import { runPetAssist, looksLikeResume, resolveProxyUrl } from './utils/aiClient';
+import { runPetAssist, runAiRoute, looksLikeResume, resolveProxyUrl } from './utils/aiClient';
 import { MAX_ARTICLE_CHARS, matchSummarizeCommand, summarizeWebpageOrScreen } from './utils/pageSummarizer';
 import { setKeepAwake } from './utils/keepAwake';
 import {
@@ -1091,6 +1091,175 @@ export default function App() {
     [petConfig.petName, petConfig.vibe, proState.active, byokState, isOffline, startExecuting, stopExecuting, flashSuccess, say]
   );
 
+  const handlePlannedCommand = useCallback(
+    async (q: string) => {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 15000);
+      let route: { type: string; reply: string; steps: any[]; followUpPrompt: string } | null = null;
+      try {
+        route = await runAiRoute({
+          prompt: q,
+          context: '',
+          petName: petConfig.petName,
+          vibe: petConfig.vibe,
+          signal: controller.signal,
+        });
+      } catch (err: any) {
+        window.clearTimeout(timeoutId);
+        const msg =
+          err?.name === 'AbortError'
+            ? 'Router timed out after 15 seconds.'
+            : err instanceof Error && err.message
+              ? err.message
+              : 'Could not route that request.';
+        setResult({
+          kind: 'error',
+          badge: 'AI ROUTE',
+          headline: msg,
+          bullets: [msg],
+          fixSnippet: '',
+        });
+        return;
+      }
+      window.clearTimeout(timeoutId);
+
+      if (route?.type === 'answer') {
+        const reply = route.reply || 'Done.';
+        setResult({
+          kind: 'answer',
+          badge: 'AI',
+          headline: 'Done',
+          bullets: [reply],
+          fixSnippet: '',
+        });
+        flashSuccess('default', { message: reply }, { badge: 'AI', ms: 5000 });
+        return;
+      }
+
+      const steps = Array.isArray(route?.steps) && route.steps.length > 0
+        ? route.steps
+        : [];
+      const followUpPrompt = route?.followUpPrompt || q;
+
+      if (steps.length === 0) {
+        setResult({
+          kind: 'error',
+          badge: 'AI ROUTE',
+          headline: 'No steps returned.',
+          bullets: ['No steps returned.'],
+          fixSnippet: '',
+        });
+        return;
+      }
+
+      let fileMatches: any[] = [];
+      let fileText = '';
+      let screenText = '';
+      let openedPath = '';
+
+      const stepLabel = (tool: string, arg: string, index: number) => {
+        const total = steps.length;
+        if (tool === 'find_file') return `Step ${index + 1}/${total}: Finding ${arg || 'files'}...`;
+        if (tool === 'open_path') return `Step ${index + 1}/${total}: Opening path...`;
+        if (tool === 'read_file') return `Step ${index + 1}/${total}: Reading file...`;
+        if (tool === 'read_screen') return `Step ${index + 1}/${total}: Reading screen...`;
+        return `Step ${index + 1}/${total}: Working...`;
+      };
+
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i] || {};
+        const tool = String(step.tool || '');
+        const arg = String(step.arg || '').trim();
+        setResult({
+          kind: 'info',
+          badge: 'AI ROUTE',
+          headline: stepLabel(tool, arg, i),
+          bullets: [],
+          fixSnippet: '',
+        });
+
+        try {
+          if (tool === 'find_file') {
+            const searchRes = await searchUserFiles(arg || q);
+            fileMatches = Array.isArray(searchRes?.files) ? searchRes.files : [];
+            setResult({
+              kind: 'files',
+              badge: 'AI ROUTE',
+              headline:
+                fileMatches.length > 0
+                  ? `${fileMatches.length} file${fileMatches.length === 1 ? '' : 's'} for "${arg || q}"`
+                  : `No matches for "${arg || q}"`,
+              bullets: [],
+              fixSnippet: '',
+              files: fileMatches,
+            });
+          } else if (tool === 'open_path') {
+            const target = arg || fileMatches[0]?.path || openedPath;
+            if (target) {
+              await openPathViaOpener(target);
+              openedPath = target;
+            }
+          } else if (tool === 'read_file') {
+            const target = arg || fileMatches[0]?.path || openedPath;
+            if (target) {
+              const doc = await readLocalDocument(target);
+              if (doc?.ok && doc.text) fileText = String(doc.text).slice(0, 5000);
+            }
+          } else if (tool === 'read_screen') {
+            const screen = await readActiveScreenText();
+            screenText = String(screen?.text || '').slice(0, 5000);
+          }
+        } catch (err: any) {
+          const msg = err instanceof Error && err.message ? err.message : 'Step failed.';
+          setResult({
+            kind: 'error',
+            badge: 'AI ROUTE',
+            headline: msg,
+            bullets: [msg],
+            fixSnippet: '',
+          });
+          return;
+        }
+      }
+
+      const contextParts: string[] = [];
+      if (fileMatches.length > 0) {
+        contextParts.push(
+          `Matched files:\n${fileMatches.map((f: any) => `${f?.name || 'file'} (${f?.path || ''})`).join('\n')}`
+        );
+      }
+      if (fileText) contextParts.push(`File text:\n${fileText}`);
+      if (screenText) contextParts.push(`Screen text:\n${screenText}`);
+      const contextText = contextParts.join('\n\n').slice(0, 5000);
+
+      setResult({
+        kind: 'info',
+        badge: 'AI ROUTE',
+        headline: 'Summarizing...',
+        bullets: [],
+        fixSnippet: '',
+      });
+
+      try {
+        await callPetAi({
+          command: followUpPrompt,
+          contextText,
+          mode: 'command',
+        });
+      } catch (err: any) {
+        const msg = err instanceof Error && err.message ? err.message : 'Could not finish plan.';
+        setResult({
+          kind: 'error',
+          badge: 'AI ROUTE',
+          headline: msg,
+          bullets: [msg],
+          fixSnippet: '',
+        });
+      }
+    },
+    [petConfig.petName, petConfig.vibe, callPetAi, flashSuccess]
+  );
+
   const handleOpenProActivation = useCallback(() => {
     soundSynth.playClick();
     setUpgradePrompt(null);
@@ -2066,9 +2235,9 @@ export default function App() {
         await handleLocalSummarize(null);
         return;
       }
-      await callPetAi({ command: q, mode: 'command' });
+      await handlePlannedCommand(q);
     },
-    [command, targetRole, proState.active, handlePanicClean, handleToggleLockedIn, handleFixCode, handleReadScreen, handleLocalSummarize, handleWriteInNotepad, handleToggleCoffeeMode, handleCompressImage, handlePickScreenColor, handleGrepFiles, handleActivateLicense, handleDeactivateLicense, callPetAi, flashSuccess]
+    [command, targetRole, proState.active, handlePanicClean, handleToggleLockedIn, handleFixCode, handleReadScreen, handleLocalSummarize, handleWriteInNotepad, handleToggleCoffeeMode, handleCompressImage, handlePickScreenColor, handleGrepFiles, handleActivateLicense, handleDeactivateLicense, handlePlannedCommand, callPetAi, flashSuccess]
   );
 
   const handleApplyClipboardTool = useCallback(async () => {
