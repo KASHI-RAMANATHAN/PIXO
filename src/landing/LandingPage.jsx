@@ -12,9 +12,9 @@ import { PixelSprite, SPRITES } from './pixelSprites';
 gsap.registerPlugin(ScrollTrigger);
 
 const RELEASE_WINDOWS_URL =
-  'https://github.com/KASHI-RAMANATHAN/PIXO/releases/latest/download/DeskPet_0.1.0_x64-setup.exe';
+  'https://github.com/KASHI-RAMANATHAN/PIXO/releases/latest/download/pixo_x64-setup.exe';
 const RELEASE_MACOS_URL =
-  'https://github.com/KASHI-RAMANATHAN/PIXO/releases/latest/download/DeskPet_0.1.0_aarch64.dmg';
+  'https://github.com/KASHI-RAMANATHAN/PIXO/releases/latest/download/pixo_aarch64.dmg';
 
 function detectOS() {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
