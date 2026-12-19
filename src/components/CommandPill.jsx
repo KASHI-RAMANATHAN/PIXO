@@ -1,0 +1,1242 @@
+import React, { useState } from 'react';
+import { PetSprite } from './PetSprite';
+import { CodeBuilder } from './CodeBuilder';
+import { PET_TYPES, VIBE_OPTIONS } from '../state/petConfig';
+import { FREE_DAILY_TOKEN_LIMIT, formatTokens } from '../state/usageStore';
+import { PIXEL_PROPS, XP_INTERVAL_MS } from '../state/xpStore';
+import { isSafeHttpUrl } from '../desktop/tauriBridge';
+import { normalizeTag } from '../desktop/pocketStash';
+import { CLIPBOARD_SAMPLES } from '../desktop/clipboardWatcher';
+import { PixelPropIcon } from './DeskProps';
+import { EyedropperButton } from './OsSuperpowersLayer';
+import { ProGateModal } from './ProGateModal';
+
+function formatTimer(totalSec) {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const m = String(Math.floor(safe / 60)).padStart(2, '0');
+  const s = String(safe % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function formatFileSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function CommandPill({
+  pillRef,
+  inputRef,
+  style,
+  petConfig,
+  onUpdateConfig,
+  petState,
+  activeTab,
+  onChangeTab,
+  onClose,
+  command,
+  onChangeCommand,
+  onSubmitCommand,
+  isBusy,
+  result,
+  onCopyText,
+  lastCleanUndo,
+  onPanicClean,
+  onUndoPanicClean,
+  focusActive,
+  focusSecondsLeft,
+  focusStreakCount,
+  onToggleLockedIn,
+  onTldrScreen,
+  vibeSyncActive,
+  mediaStatus,
+  audioVolumes,
+  soundActive,
+  onToggleVibeSync,
+  onToggleAudioChannel,
+  onChangeVolume,
+  stash,
+  manualNote,
+  onChangeManualNote,
+  onAddManualStash,
+  onRemoveStash,
+  onOpenSafeUrl,
+  onSummarizeStash,
+  onTestDevSample,
+  onRunDevMacro,
+  pendingConfirm,
+  onConfirmTool,
+  onCancelConfirm,
+  clipboardTool,
+  onCheckClipboard,
+  onApplyClipboardTool,
+  onDismissClipboardTool,
+  onOpenFile,
+  onRevealFile,
+  usage,
+  proState,
+  byokState,
+  upgradePrompt,
+  onDismissUpgrade,
+  onOpenProActivation,
+  onRequestProUpgrade,
+  onTriggerProFeature,
+  onActivateLicense,
+  onDeactivateLicense,
+  onSaveByok,
+  onClearByok,
+  licenseInputRef,
+  buildUsage,
+  tokenUsage,
+  onUpdateTokenUsage,
+  onConsumeFreeBuild,
+  onRefreshBuildUsage,
+  onStartCoding,
+  onUpdateCodingProgress,
+  onFinishCoding,
+  onStopCoding,
+  onFixCode,
+  onReadScreen,
+  onAiExplainPage,
+  onOpenNotePreview,
+  targetRole,
+  onChangeTargetRole,
+  activeFilePath,
+  onChangeActiveFilePath,
+  onWriteFixToFile,
+  onInsertIntoVscode,
+  xpState,
+  onBuyOrToggleProp,
+  keepAwake,
+  onToggleKeepAwake,
+  onPickColor,
+  onComparePricing,
+  isOffline,
+  isTauri,
+}) {
+  const [devPackExpanded, setDevPackExpanded] = useState(Boolean(petConfig.devPackEnabled));
+  const [byokExpanded, setByokExpanded] = useState(Boolean(byokState?.active));
+  const [licenseInput, setLicenseInput] = useState('');
+  const [licenseBusy, setLicenseBusy] = useState(false);
+  const [licenseMsg, setLicenseMsg] = useState({ kind: '', text: '' });
+  const [byokInput, setByokInput] = useState('');
+  const [byokProvider, setByokProvider] = useState(
+    byokState?.provider === 'openrouter' ? 'openrouter' : 'gemini'
+  );
+  const [byokMsg, setByokMsg] = useState('');
+  const [roleRowOpen, setRoleRowOpen] = useState(false);
+
+  const isUnlimited = Boolean(proState?.active || byokState?.active);
+  const showRoleRow = roleRowOpen || Boolean(result?.isResume) || Boolean(String(targetRole || '').trim());
+  const tokenLimit = tokenUsage?.limit ?? FREE_DAILY_TOKEN_LIMIT;
+  const remainingTokens = tokenUsage?.remaining ?? tokenLimit;
+  const fuelPct = isUnlimited ? 100 : (tokenUsage?.percentRemaining ?? 100);
+
+  const toggleDevPack = () => {
+    const next = !devPackExpanded;
+    setDevPackExpanded(next);
+    onUpdateConfig({ devPackEnabled: next });
+  };
+
+  const handleLicenseSubmit = async (e) => {
+    e.preventDefault();
+    if (!licenseInput.trim() || licenseBusy) return;
+    setLicenseBusy(true);
+    setLicenseMsg({ kind: '', text: '' });
+    const res = await onActivateLicense(licenseInput.trim());
+    setLicenseBusy(false);
+    if (res?.ok) {
+      setLicenseInput('');
+      setLicenseMsg({ kind: 'ok', text: res.message || 'Pro Pass unlocked!' });
+    } else {
+      setLicenseMsg({ kind: 'err', text: res?.error || 'Invalid license key.' });
+    }
+  };
+
+  const handleByokSave = (e) => {
+    e.preventDefault();
+    const cleaned = byokInput.trim();
+    if (!cleaned) return;
+    const saved = onSaveByok(cleaned, byokProvider);
+    setByokProvider(saved.provider === 'openrouter' ? 'openrouter' : 'gemini');
+    setByokInput('');
+    const label = saved.provider === 'openrouter' ? 'OpenRouter' : 'Google AI Studio';
+    setByokMsg(`Saved locally (${label} · ${saved.keyMasked}).`);
+  };
+
+  const handleByokClear = () => {
+    onClearByok();
+    setByokInput('');
+    setByokMsg('BYOK key cleared from this browser.');
+  };
+
+  return (
+    <div
+      ref={pillRef}
+      className="dp-pill"
+      style={style}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      {/* Dynamic header branded with user's chosen petName */}
+      <div className="dp-pill-header">
+        <div className="dp-pill-identity">
+          <span className="dp-pill-name">{petConfig.petName}</span>
+          <span className="dp-pill-vibe-tag">{petConfig.vibe}</span>
+        </div>
+
+        <div className="dp-tabs" role="tablist" aria-label={`${petConfig.petName} menu`}>
+          {[
+            { id: 'home', label: 'Home' },
+            { id: 'build', label: 'Build' },
+            { id: 'stash', label: `Stash${stash.length ? ` (${stash.length})` : ''}` },
+            { id: 'settings', label: 'Set' },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              className={`dp-tab ${activeTab === tab.id ? 'dp-tab--active' : ''}`}
+              onClick={() => onChangeTab(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          className="dp-icon-btn"
+          aria-label={`Close ${petConfig.petName}`}
+          onClick={onClose}
+        >
+          ×
+        </button>
+      </div>
+
+      <div className="dp-pill-body">
+        {/* === HOME TAB: Clean front door with 4 real Gen Z actions === */}
+        {activeTab === 'home' && (
+          <>
+            <form className="dp-input-row" onSubmit={onSubmitCommand}>
+              <input
+                ref={inputRef}
+                className="dp-input"
+                type="text"
+                value={command}
+                onChange={(e) => onChangeCommand(e.target.value)}
+                placeholder={`tldr, summarize <url>, find, yt, or ask ${petConfig.petName}…`}
+              />
+              <EyedropperButton onClick={onPickColor} disabled={isBusy} />
+              <button
+                type="submit"
+                className="dp-btn dp-btn--accent dp-btn--sm"
+                disabled={!command.trim() || isBusy}
+              >
+                Go
+              </button>
+            </form>
+
+            {/* Zero-token clipboard helper pill (auto-checked on open or via quick chip) */}
+            {clipboardTool ? (
+              <div className="dp-clip-bar" role="status" aria-live="polite">
+                <div className="dp-clip-meta">
+                  <span className="dp-clip-title">
+                    {clipboardTool.swatch && (
+                      <span className="dp-swatch" style={{ background: clipboardTool.swatch }} />
+                    )}
+                    <span>{clipboardTool.label}</span>
+                  </span>
+                  <span className="dp-clip-preview" title={clipboardTool.preview}>
+                    {clipboardTool.preview}
+                  </span>
+                </div>
+                <div className="dp-clip-actions">
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--accent dp-btn--sm"
+                    onClick={onApplyClipboardTool}
+                  >
+                    {clipboardTool.actionLabel}
+                  </button>
+                  <button
+                    type="button"
+                    className="dp-icon-btn"
+                    aria-label="Dismiss clipboard suggestion"
+                    onClick={onDismissClipboardTool}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="dp-quick-chip-row">
+                <div className="dp-row-tight">
+                  <button
+                    type="button"
+                    className="dp-quick-chip dp-quick-chip--accent"
+                    onClick={() => onReadScreen(false)}
+                    disabled={isBusy}
+                    title="Read foreground screen, PDF, or clipboard with zero screenshots"
+                  >
+                    Read Screen
+                  </button>
+                  <button
+                    type="button"
+                    className="dp-quick-chip dp-quick-chip--accent"
+                    onClick={() => {
+                      setRoleRowOpen(true);
+                      onReadScreen(true);
+                    }}
+                    disabled={isBusy}
+                    title="Audit open resume or CV for ATS metrics, verbs, and keywords"
+                  >
+                    ATS Check
+                  </button>
+                  <button
+                    type="button"
+                    className="dp-quick-chip"
+                    onClick={onFixCode}
+                    disabled={isBusy}
+                  >
+                    Fix Code
+                  </button>
+                  <button
+                    type="button"
+                    className="dp-quick-chip"
+                    onClick={onCheckClipboard}
+                  >
+                    Clip
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {showRoleRow && (
+              <form
+                className="dp-role-row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!isUnlimited) {
+                    onRequestProUpgrade('Target Job Description Match');
+                    return;
+                  }
+                  onReadScreen(true, targetRole);
+                }}
+              >
+                {isUnlimited ? (
+                  <input
+                    className="dp-key-input"
+                    type="text"
+                    value={targetRole}
+                    onChange={(e) => onChangeTargetRole(e.target.value)}
+                    maxLength={2400}
+                    placeholder="Target Job Description (Pro) — paste job listing…"
+                    aria-label="Target Job Description (Pro)"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="dp-jd-lock-btn"
+                    onClick={() => onRequestProUpgrade('Target Job Description Match')}
+                    title="Pro lets you match your resume directly against any pasted job listing"
+                  >
+                    <span className="dp-jd-lock-text">Target Job Description (Pro)</span>
+                    <span className="dp-pro-tag">PRO</span>
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  className="dp-btn dp-btn--accent dp-btn--sm"
+                  disabled={isBusy}
+                >
+                  Match JD
+                </button>
+              </form>
+            )}
+
+            {/* 4 signature Gen Z quick workflows */}
+            <div className="dp-action-grid">
+              <button
+                type="button"
+                className="dp-action-card"
+                onClick={onPanicClean}
+                disabled={isBusy}
+              >
+                <span className="dp-action-title">Panic Clean</span>
+                <span className="dp-action-sub">Sort Downloads &amp; Desktop</span>
+              </button>
+
+              <button
+                type="button"
+                className={`dp-action-card ${focusActive ? 'dp-action-card--active' : ''}`}
+                onClick={onToggleLockedIn}
+              >
+                <span className="dp-action-title">
+                  {focusActive ? `Locked In · ${formatTimer(focusSecondsLeft)}` : 'Locked In'}
+                </span>
+                <span className="dp-action-sub">
+                  {focusActive
+                    ? 'Brown noise on · tap to pause'
+                    : `25m focus · ${focusStreakCount} streak`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="dp-action-card"
+                onClick={onTldrScreen}
+                disabled={isBusy}
+              >
+                <span className="dp-action-title">TL;DR Screen</span>
+                <span className="dp-action-sub">0-token instant summary</span>
+              </button>
+
+              <button
+                type="button"
+                className={`dp-action-card ${vibeSyncActive ? 'dp-action-card--active' : ''}`}
+                onClick={onToggleVibeSync}
+              >
+                <span className="dp-action-title">Vibe Sync</span>
+                <span className="dp-action-sub">
+                  {mediaStatus?.playing && mediaStatus?.title
+                    ? mediaStatus.title
+                    : vibeSyncActive
+                      ? 'Rain + lo-fi active'
+                      : 'Sync media & lo-fi'}
+                </span>
+              </button>
+            </div>
+
+            {/* Compact Pro badge features */}
+            <div className="dp-pro-strip">
+              <button
+                type="button"
+                className="dp-pro-chip"
+                onClick={() => onTriggerProFeature('pdf_tldr')}
+                disabled={isBusy}
+              >
+                <span className="dp-pro-chip-label">Full PDF TL;DR</span>
+                <span className={`dp-pro-tag ${proState?.active ? 'dp-pro-tag--unlocked' : ''}`}>
+                  {proState?.active ? 'ON' : 'PRO'}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="dp-pro-chip"
+                onClick={() => onTriggerProFeature('email_rewrite')}
+                disabled={isBusy}
+              >
+                <span className="dp-pro-chip-label">AI Email Rewrite</span>
+                <span className={`dp-pro-tag ${proState?.active ? 'dp-pro-tag--unlocked' : ''}`}>
+                  {proState?.active ? 'ON' : 'PRO'}
+                </span>
+              </button>
+            </div>
+
+            {/* Non-intrusive Pro gate modal when hitting 0 fuel, large file (>6k chars), or clicking a Pro feature */}
+            <ProGateModal
+              upgradePrompt={upgradePrompt}
+              isPro={Boolean(proState?.active)}
+              onDismiss={onDismissUpgrade}
+              onComparePricing={onComparePricing}
+              onOpenProActivation={onOpenProActivation}
+            />
+
+            {/* Slim inline volume bar when Vibe Sync or Locked In audio is active */}
+            {(vibeSyncActive || focusActive) && (
+              <div className="dp-audio-strip">
+                <div className="dp-audio-pills">
+                  {[
+                    { key: 'brown', label: 'Brown' },
+                    { key: 'rain', label: 'Rain' },
+                    { key: 'drone', label: 'Lo-Fi' },
+                  ].map((ch) => (
+                    <button
+                      key={ch.key}
+                      type="button"
+                      className={`dp-mini-pill ${soundActive[ch.key] ? 'dp-mini-pill--on' : ''}`}
+                      onClick={() => onToggleAudioChannel(ch.key)}
+                    >
+                      {ch.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  className="dp-slider"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.02"
+                  value={soundActive.brown ? audioVolumes.brown : soundActive.rain ? audioVolumes.rain : audioVolumes.drone}
+                  aria-label="Ambient audio volume"
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    onChangeVolume('brown', v);
+                    onChangeVolume('rain', v);
+                    onChangeVolume('drone', Math.min(0.85, v * 0.8));
+                  }}
+                />
+              </div>
+            )}
+
+            {/* Confirmation pill for destructive Dev Pack tools */}
+            {pendingConfirm && (
+              <div className="dp-confirm-box" role="alertdialog" aria-label={`Confirm ${pendingConfirm.label}`}>
+                <div className="dp-confirm-text">
+                  <strong>{pendingConfirm.label}:</strong> {pendingConfirm.warning}
+                </div>
+                <div className="dp-row">
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--amber dp-btn--sm"
+                    onClick={() => onConfirmTool(pendingConfirm.toolId)}
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--sm"
+                    onClick={onCancelConfirm}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Undo banner for Panic Clean */}
+            {lastCleanUndo && (
+              <div className="dp-undo-bar">
+                <span>
+                  {lastCleanUndo.movedCount} file{lastCleanUndo.movedCount === 1 ? '' : 's'} moved to dated folders
+                </span>
+                <button
+                  type="button"
+                  className="dp-btn dp-btn--amber dp-btn--sm"
+                  onClick={onUndoPanicClean}
+                >
+                  Undo
+                </button>
+              </div>
+            )}
+
+            {/* Dynamic vibe-styled result card */}
+            {result && (
+              <div className={`dp-result ${result.kind === 'error' ? 'dp-result--error' : ''}`}>
+                <div className="dp-result-head">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    {result.swatch && (
+                      <span className="dp-swatch" style={{ background: result.swatch }} />
+                    )}
+                    <span>{result.headline}</span>
+                  </span>
+                  {result.badge && (
+                    <span className="dp-local-badge">{result.badge}</span>
+                  )}
+                </div>
+                {result.bullets.length > 0 && (
+                  <ul className="dp-bullets">
+                    {result.bullets.map((b, i) => (
+                      <li key={i}>{b}</li>
+                    ))}
+                  </ul>
+                )}
+                {result.aiExplainText && (
+                  <div className="dp-row">
+                    <button
+                      type="button"
+                      className="dp-quick-chip dp-quick-chip--accent"
+                      onClick={() => onAiExplainPage(result.aiExplainText, result.aiExplainTitle)}
+                      disabled={isBusy}
+                      title="Send only the stripped article text (max 4,500 chars) to Gemini Flash Lite"
+                    >
+                      {isUnlimited ? 'AI Explain (Unlimited)' : 'AI Explain (Uses ~400 fuel)'}
+                    </button>
+                  </div>
+                )}
+                {!isUnlimited && (result.isMultiPagePdf || result.screenTruncated) && (
+                  <button
+                    type="button"
+                    className="dp-pro-chip dp-pro-chip--inline"
+                    onClick={() => onRequestProUpgrade('Multi-Page PDF Read')}
+                  >
+                    <span className="dp-pro-chip-label">Read full multi-page PDF (12k)</span>
+                    <span className="dp-pro-tag">PRO</span>
+                  </button>
+                )}
+                {Array.isArray(result.files) && result.files.length > 0 && (
+                  <div className="dp-file-list">
+                    {result.files.map((file) => (
+                      <div key={file.path} className="dp-file-item">
+                        <div className="dp-file-top">
+                          <span className="dp-file-ext">{file.ext || 'FILE'}</span>
+                          <div className="dp-file-meta">
+                            <span className="dp-file-name" title={file.path}>
+                              {file.name}
+                            </span>
+                            <span className="dp-file-sub" title={file.path}>
+                              {file.folder} · {formatFileSize(file.sizeBytes)}
+                              {file.lineNumber ? ` · L${file.lineNumber}` : ''}
+                            </span>
+                            {file.snippet && (
+                              <span
+                                className="dp-file-sub"
+                                style={{ color: '#F4F4F0', opacity: 0.88 }}
+                                title={file.snippet}
+                              >
+                                {file.snippet}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="dp-file-actions">
+                          <button
+                            type="button"
+                            className="dp-btn dp-btn--accent dp-btn--sm"
+                            onClick={() => onOpenFile(file)}
+                          >
+                            Open
+                          </button>
+                          <button
+                            type="button"
+                            className="dp-btn dp-btn--sm"
+                            onClick={() => onRevealFile(file)}
+                          >
+                            Show in Folder
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {(result.url || result.altUrl) && (
+                  <div className="dp-row">
+                    {result.url && (
+                      <button
+                        type="button"
+                        className="dp-btn dp-btn--accent dp-btn--sm"
+                        onClick={() => onOpenSafeUrl(result.url)}
+                      >
+                        Open Link ↗
+                      </button>
+                    )}
+                    {result.altUrl && (
+                      <button
+                        type="button"
+                        className="dp-btn dp-btn--sm"
+                        onClick={() => onOpenSafeUrl(result.altUrl)}
+                      >
+                        {result.altLabel || 'Mail App'}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {result.fixSnippet && (
+                  <>
+                    <pre className="dp-code">{result.fixSnippet}</pre>
+                    <div className="dp-row">
+                      <button
+                        type="button"
+                        className="dp-btn dp-btn--accent dp-btn--sm"
+                        onClick={() => onCopyText(result.fixSnippet)}
+                      >
+                        {result.copyLabel || 'Copy'}
+                      </button>
+                      {result.kind === 'notepad' && onOpenNotePreview && (
+                        <button
+                          type="button"
+                          className="dp-btn dp-btn--sm"
+                          onClick={() =>
+                            onOpenNotePreview(
+                              result.noteFilename || 'deskpet-note.txt',
+                              result.notePath || '~/Desktop/DeskPet-Notes/deskpet-note.txt',
+                              result.fixSnippet
+                            )
+                          }
+                        >
+                          Open Preview
+                        </button>
+                      )}
+                      {!result.isResume && result.kind !== 'notepad' && (
+                        <button
+                          type="button"
+                          className="dp-btn dp-btn--sm"
+                          onClick={() => onInsertIntoVscode(result.fixSnippet, activeFilePath)}
+                        >
+                          Insert into VS Code
+                        </button>
+                      )}
+                    </div>
+                    {!result.isResume && result.kind !== 'notepad' && (
+                      <input
+                        className="dp-key-input"
+                        type="text"
+                        value={activeFilePath || ''}
+                        onChange={(e) => onChangeActiveFilePath(e.target.value)}
+                        placeholder="Target file (optional — auto-creates snippet file)"
+                        aria-label="Target file path for VS Code insert"
+                        spellCheck={false}
+                      />
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* === BUILD TAB: Full multi-file architecture planner + live VS Code streaming === */}
+        {activeTab === 'build' && (
+          <CodeBuilder
+            petConfig={petConfig}
+            proState={proState}
+            byokState={byokState}
+            tokenUsage={tokenUsage}
+            onUpdateTokenUsage={onUpdateTokenUsage}
+            onSaveByok={onSaveByok}
+            onOpenProActivation={onOpenProActivation}
+            onStartCoding={onStartCoding}
+            onUpdateCodingProgress={onUpdateCodingProgress}
+            onFinishCoding={onFinishCoding}
+            onStopCoding={onStopCoding}
+            onActiveFileChange={onChangeActiveFilePath}
+            onCopyText={onCopyText}
+          />
+        )}
+
+        {/* === STASH TAB: Drag-and-drop Pocket Stash (last 5 auto-tagged items) === */}
+        {activeTab === 'stash' && (
+          <>
+            <form className="dp-input-row" onSubmit={onAddManualStash}>
+              <input
+                className="dp-input"
+                type="text"
+                value={manualNote}
+                onChange={(e) => onChangeManualNote(e.target.value)}
+                placeholder={`Drop or paste onto ${petConfig.petName}…`}
+              />
+              <button type="submit" className="dp-btn dp-btn--sm" disabled={!manualNote.trim()}>
+                Save
+              </button>
+            </form>
+
+            {stash.length === 0 ? (
+              <div className="dp-empty">
+                Drag notes, links, or files straight onto {petConfig.petName}. Last 5 items stay tucked here.
+              </div>
+            ) : (
+              <>
+                <div className="dp-stash-list">
+                  {stash.map((item) => {
+                    const tag = normalizeTag(item);
+                    const canOpen = isSafeHttpUrl(item.value);
+                    return (
+                      <div key={item.id} className="dp-stash-item">
+                        <span className={`dp-tag dp-tag--${tag}`}>{tag}</span>
+                        <span className="dp-stash-value" title={item.value}>
+                          {item.value}
+                        </span>
+                        <div className="dp-row-tight">
+                          {canOpen && (
+                            <button
+                              type="button"
+                              className="dp-icon-btn"
+                              title="Open link"
+                              aria-label="Open link"
+                              onClick={() => onOpenSafeUrl(item.value)}
+                            >
+                              ↗
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="dp-icon-btn"
+                            title="Copy"
+                            aria-label="Copy item"
+                            onClick={() => onCopyText(item.value)}
+                          >
+                            ⧉
+                          </button>
+                          <button
+                            type="button"
+                            className="dp-icon-btn"
+                            title="Remove"
+                            aria-label="Remove item"
+                            onClick={() => onRemoveStash(item.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  className="dp-btn dp-btn--accent dp-btn--full"
+                  onClick={onSummarizeStash}
+                  disabled={isBusy}
+                >
+                  Summarize Stashed Notes
+                </button>
+              </>
+            )}
+
+            {/* Focus XP & Pixel Shop (0-token local desk props + Coffee Mode quick switch) */}
+            <div className="dp-xp-shop">
+              <div className="dp-xp-head">
+                <div>
+                  <span className="dp-label">Focus XP &amp; Pixel Shop</span>
+                  <div className="dp-xp-sub">
+                    +10 XP / 5m in VS Code, Figma, Docs, Terminal
+                    {xpState?.productiveMs > 0
+                      ? ` · ${Math.max(1, Math.ceil((XP_INTERVAL_MS - xpState.productiveMs) / 60000))}m to next`
+                      : ''}
+                  </div>
+                </div>
+                <span className="dp-local-badge">{xpState?.xp ?? 0} XP</span>
+              </div>
+
+              <div className="dp-xp-toolbar">
+                <button
+                  type="button"
+                  className={`dp-chip ${keepAwake ? 'dp-chip--active' : ''}`}
+                  onClick={onToggleKeepAwake}
+                  title="Keep screen awake (`coffee` / `stay awake`)"
+                >
+                  Coffee Mode {keepAwake ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              <div className="dp-xp-grid">
+                {PIXEL_PROPS.map((prop) => {
+                  const owned = Boolean(xpState?.ownedPropIds?.includes(prop.id));
+                  const equipped = Boolean(xpState?.equippedPropIds?.includes(prop.id));
+                  const canAfford = (xpState?.xp ?? 0) >= prop.cost;
+                  return (
+                    <div
+                      key={prop.id}
+                      className={`dp-xp-card ${equipped ? 'dp-xp-card--equipped' : ''}`}
+                    >
+                      <div className="dp-xp-card-top">
+                        <PixelPropIcon propId={prop.id} size={20} animated={equipped} />
+                        <span className="dp-xp-cost">{owned ? 'Owned' : `${prop.cost} XP`}</span>
+                      </div>
+                      <span className="dp-xp-name">{prop.label}</span>
+                      <button
+                        type="button"
+                        className={`dp-btn dp-btn--sm ${equipped ? 'dp-btn--accent' : ''}`}
+                        disabled={!owned && !canAfford}
+                        onClick={() => onBuyOrToggleProp?.(prop.id)}
+                      >
+                        {equipped ? 'Equipped' : owned ? 'Equip' : 'Unlock'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* === SETTINGS TAB: Pet Name, Shell Picker, Vibe, and collapsible Dev Pack === */}
+        {activeTab === 'settings' && (
+          <>
+            <div className="dp-field">
+              <label className="dp-label" htmlFor="dp-pet-name-input">
+                Pet Name
+              </label>
+              <input
+                id="dp-pet-name-input"
+                className="dp-text-input"
+                type="text"
+                maxLength={20}
+                value={petConfig.petName}
+                onChange={(e) => onUpdateConfig({ petName: e.target.value })}
+                placeholder="Bit"
+              />
+            </div>
+
+            <div className="dp-field">
+              <span className="dp-label">Choose Shell</span>
+              <div className="dp-pet-grid">
+                {PET_TYPES.map((shell) => {
+                  const locked = !proState?.active && shell.id !== 'bitbot';
+                  return (
+                    <button
+                      key={shell.id}
+                      type="button"
+                      className={`dp-pet-card ${petConfig.petType === shell.id ? 'dp-pet-card--active' : ''}`}
+                      onClick={() => {
+                        if (locked) {
+                          onRequestProUpgrade(`${shell.label} Shell`);
+                          return;
+                        }
+                        onUpdateConfig({ petType: shell.id });
+                      }}
+                    >
+                      <PetSprite
+                        petType={shell.id}
+                        petName={shell.label}
+                        state="idle"
+                        size={44}
+                        facing={1}
+                      />
+                      <span className="dp-pet-card-label">
+                        {shell.label}
+                        {locked ? ' · PRO' : ''}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="dp-field">
+              <span className="dp-label">Personality Vibe</span>
+              <div className="dp-vibe-row">
+                {VIBE_OPTIONS.map((opt) => {
+                  const locked = !proState?.active && opt.id !== 'bestie';
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`dp-vibe-btn ${petConfig.vibe === opt.id ? 'dp-vibe-btn--active' : ''}`}
+                      onClick={() => {
+                        if (locked) {
+                          onRequestProUpgrade(`${opt.label} Vibe`);
+                          return;
+                        }
+                        onUpdateConfig({ vibe: opt.id });
+                      }}
+                      title={opt.desc}
+                    >
+                      {opt.label}
+                      {locked ? ' · PRO' : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Collapsible Dev Pack tucked safely inside Settings */}
+            <div className="dp-devpack">
+              <button
+                type="button"
+                className="dp-devpack-toggle"
+                aria-expanded={devPackExpanded}
+                onClick={toggleDevPack}
+              >
+                <span>Dev Pack</span>
+                <span className="dp-devpack-state">{devPackExpanded ? 'Hide' : 'Show'}</span>
+              </button>
+
+              {devPackExpanded && (
+                <div className="dp-devpack-body">
+                  <span className="dp-sublabel">Clipboard Helpers</span>
+                  <div className="dp-chip-grid">
+                    <button
+                      type="button"
+                      className="dp-btn dp-btn--sm"
+                      onClick={() => onTestDevSample(CLIPBOARD_SAMPLES.json)}
+                    >
+                      Format JSON
+                    </button>
+                    <button
+                      type="button"
+                      className="dp-btn dp-btn--sm"
+                      onClick={() => onTestDevSample(CLIPBOARD_SAMPLES.timestamp)}
+                    >
+                      Timestamp
+                    </button>
+                    <button
+                      type="button"
+                      className="dp-btn dp-btn--sm"
+                      onClick={() => onTestDevSample(CLIPBOARD_SAMPLES.color)}
+                    >
+                      Hex
+                    </button>
+                    <button
+                      type="button"
+                      className="dp-btn dp-btn--sm"
+                      onClick={() => onTestDevSample(CLIPBOARD_SAMPLES.url)}
+                    >
+                      Clean Link
+                    </button>
+                    <button
+                      type="button"
+                      className="dp-btn dp-btn--sm"
+                      onClick={() => onTestDevSample(CLIPBOARD_SAMPLES.error)}
+                    >
+                      Error Trace
+                    </button>
+                  </div>
+
+                  <span className="dp-sublabel">OS Macros</span>
+                  <div className="dp-chip-grid">
+                    <button
+                      type="button"
+                      className="dp-btn dp-btn--sm"
+                      onClick={() => onRunDevMacro('git_status')}
+                    >
+                      git status
+                    </button>
+                    <button
+                      type="button"
+                      className="dp-btn dp-btn--sm"
+                      onClick={() => onRunDevMacro('toggle_dark_mode')}
+                    >
+                      Dark Mode
+                    </button>
+                    <button
+                      type="button"
+                      className="dp-btn dp-btn--sm dp-btn--danger"
+                      onClick={() => onRunDevMacro('kill_port_3000')}
+                    >
+                      Free Port 3000
+                    </button>
+                    <button
+                      type="button"
+                      className="dp-btn dp-btn--sm dp-btn--danger"
+                      onClick={() => onRunDevMacro('empty_trash')}
+                    >
+                      Empty Trash
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 1. Pro Pass Activation */}
+            <div className={`dp-settings-card ${proState?.active ? 'dp-settings-card--pro' : ''}`}>
+              <div className="dp-settings-head">
+                <span className="dp-label">Pro Pass Activation</span>
+                <span className={`dp-pro-tag ${proState?.active ? 'dp-pro-tag--unlocked' : ''}`}>
+                  {proState?.active ? 'Active Pro Pass' : 'LIFETIME'}
+                </span>
+              </div>
+
+              {proState?.active ? (
+                <>
+                  <span className="dp-inline-note dp-inline-note--ok">
+                    Fuel caps removed. All 4 pet shells &amp; personality vibes unlocked ({proState.keyMasked}).
+                  </span>
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--sm"
+                    onClick={() => {
+                      onDeactivateLicense();
+                      setLicenseMsg({ kind: '', text: 'Reverted to Free plan (25k free fuel/day).' });
+                    }}
+                  >
+                    Remove License
+                  </button>
+                </>
+              ) : (
+                <form className="dp-field" onSubmit={handleLicenseSubmit}>
+                  <div className="dp-key-row">
+                    <input
+                      ref={licenseInputRef}
+                      className="dp-key-input"
+                      type="text"
+                      value={licenseInput}
+                      onChange={(e) => setLicenseInput(e.target.value)}
+                      placeholder="License key (or BIT-PRO-TEST)"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="submit"
+                      className="dp-btn dp-btn--accent dp-btn--sm"
+                      disabled={!licenseInput.trim() || licenseBusy}
+                    >
+                      {licenseBusy ? '…' : 'Activate'}
+                    </button>
+                  </div>
+                  <span className="dp-inline-note">
+                    Validates via Dodo Payments. Removes fuel caps &amp; unlocks all 4 shells and vibes.
+                  </span>
+                </form>
+              )}
+
+              {licenseMsg.text && (
+                <span
+                  className={`dp-inline-note ${
+                    licenseMsg.kind === 'ok'
+                      ? 'dp-inline-note--ok'
+                      : licenseMsg.kind === 'err'
+                        ? 'dp-inline-note--err'
+                        : ''
+                  }`}
+                >
+                  {licenseMsg.text}
+                </span>
+              )}
+            </div>
+
+            {/* 2. Optional BYOK (Free Power-User Mode) — collapsible, localStorage only */}
+            <div className="dp-devpack">
+              <button
+                type="button"
+                className="dp-devpack-toggle"
+                aria-expanded={byokExpanded}
+                onClick={() => setByokExpanded((v) => !v)}
+              >
+                <span>Optional BYOK (Free Power-User)</span>
+                <span className="dp-devpack-state">
+                  {byokState?.active
+                    ? `${byokState.provider === 'openrouter' ? 'OR' : 'GEMINI'} ON`
+                    : byokExpanded
+                      ? 'Hide'
+                      : 'Show'}
+                </span>
+              </button>
+
+              {byokExpanded && (
+                <div className="dp-devpack-body">
+                  <div className="dp-provider-row">
+                    {[
+                      { id: 'gemini', label: 'Google AI Studio' },
+                      { id: 'openrouter', label: 'OpenRouter' },
+                    ].map((prov) => (
+                      <button
+                        key={prov.id}
+                        type="button"
+                        className={`dp-mini-pill ${byokProvider === prov.id ? 'dp-mini-pill--on' : ''}`}
+                        onClick={() => setByokProvider(prov.id)}
+                      >
+                        {prov.label}
+                      </button>
+                    ))}
+                  </div>
+                  <form className="dp-key-row" onSubmit={handleByokSave}>
+                    <input
+                      className="dp-key-input"
+                      type="password"
+                      value={byokInput}
+                      onChange={(e) => setByokInput(e.target.value)}
+                      placeholder={
+                        byokProvider === 'openrouter'
+                          ? 'Paste OpenRouter key (sk-or-…)…'
+                          : 'Paste Google AI Studio key…'
+                      }
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="submit"
+                      className="dp-btn dp-btn--sm"
+                      disabled={!byokInput.trim()}
+                    >
+                      Save
+                    </button>
+                  </form>
+                  <div className="dp-key-links">
+                    <a
+                      href="https://aistudio.google.com/apikey"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="dp-key-link"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        onOpenSafeUrl?.('https://aistudio.google.com/apikey');
+                      }}
+                    >
+                      Get Free Gemini Key ↗
+                    </a>
+                    <a
+                      href="https://openrouter.ai/keys"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="dp-key-link"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        onOpenSafeUrl?.('https://openrouter.ai/keys');
+                      }}
+                    >
+                      Get Free OpenRouter Key ↗
+                    </a>
+                  </div>
+                  {byokState?.active && (
+                    <div className="dp-settings-head">
+                      <span className="dp-inline-note dp-inline-note--ok">
+                        Active: {byokState.provider === 'openrouter' ? 'OpenRouter' : 'Google AI Studio'} ({byokState.keyMasked})
+                      </span>
+                      <button
+                        type="button"
+                        className="dp-btn dp-btn--sm dp-btn--danger"
+                        onClick={handleByokClear}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
+                  <span className="dp-inline-note">
+                    Stored in localStorage only. Auto-falls back to openrouter/free on 429 limits.
+                  </span>
+                  {byokMsg && <span className="dp-inline-note dp-inline-note--ok">{byokMsg}</span>}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className="dp-pill-footer">
+        <span className="dp-status-line">
+          <span
+            className={`dp-status-dot ${
+              isOffline
+                ? 'dp-status-dot--alert'
+                : petState === 'alert'
+                  ? 'dp-status-dot--alert'
+                  : petState === 'executing'
+                    ? 'dp-status-dot--busy'
+                    : ''
+            }`}
+          />
+          {isOffline
+            ? 'OFFLINE • LOCAL TOOLS READY'
+            : focusActive
+              ? 'locked in'
+              : petState}
+        </span>
+        <div className="dp-footer-fuel" aria-label="Daily token fuel">
+          <div className="dp-fuel-track">
+            <div
+              className={`dp-fuel-fill ${
+                isUnlimited
+                  ? ''
+                  : fuelPct <= 0
+                    ? 'dp-fuel-fill--empty'
+                    : fuelPct <= 25
+                      ? 'dp-fuel-fill--low'
+                      : ''
+              }`}
+              style={{ width: `${Math.max(0, Math.min(100, fuelPct))}%` }}
+            />
+          </div>
+          <span
+            className={`dp-footer-counter ${
+              isUnlimited
+                ? 'dp-footer-counter--pro'
+                : fuelPct <= 0
+                  ? 'dp-footer-counter--empty'
+                  : fuelPct <= 25
+                    ? 'dp-footer-counter--low'
+                    : ''
+            }`}
+          >
+            {proState?.active
+              ? 'PRO · Unlimited'
+              : byokState?.active
+                ? 'BYOK · Unlimited'
+                : `${formatTokens(remainingTokens)} / ${formatTokens(tokenLimit)} free fuel`}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ClearDue",
+  "description": "A cozy digital pet companion that walks around your desk, completes real multi-step human tasks, drafts messages, plans routines, and earns room cosmetics as you check things off.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

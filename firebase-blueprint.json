@@ -1,0 +1,73 @@
+{
+  "entities": {
+    "PetProfile": {
+      "title": "Pet Profile",
+      "description": "Owner-isolated digital pet state, stats, currency, unlocked cosmetics, and personality mode.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "species": { "type": "string", "enum": ["shiba", "cat", "capy"] },
+        "personalityMode": { "type": "string", "enum": ["bestie", "coach", "academic"] },
+        "humorLevel": { "type": "string", "enum": ["cozy", "witty", "chaotic"] },
+        "cuteSpeech": { "type": "string", "enum": ["clean", "kaomoji", "beeps"] },
+        "dailyAiUsed": { "type": "number" },
+        "dailyAiDate": { "type": "string", "minLength": 0, "maxLength": 10 },
+        "hunger": { "type": "number" },
+        "energy": { "type": "number" },
+        "mood": { "type": "number" },
+        "coins": { "type": "number" },
+        "xp": { "type": "number" },
+        "level": { "type": "number" },
+        "streakDays": { "type": "number" },
+        "equippedHat": { "type": "string", "minLength": 0, "maxLength": 40 },
+        "roomTheme": { "type": "string", "enum": ["sunny_loft", "kyoto_morning", "rainy_studio"] },
+        "unlockedItems": { "type": "array" },
+        "planTier": { "type": "string", "enum": ["free", "companion_plus", "creator"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "name", "species", "personalityMode",
+        "hunger", "energy", "mood", "coins", "xp", "level", "streakDays",
+        "equippedHat", "roomTheme", "unlockedItems", "planTier",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "PetTask": {
+      "title": "Pet Task",
+      "description": "Multi-step human errand handled by the digital pet companion.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "prompt": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "category": { "type": "string", "enum": ["errand", "message", "planning", "study", "money", "wellness"] },
+        "petReaction": { "type": "string", "minLength": 0, "maxLength": 200 },
+        "summary": { "type": "string", "minLength": 0, "maxLength": 400 },
+        "draftText": { "type": "string", "minLength": 0, "maxLength": 3000 },
+        "steps": { "type": "array" },
+        "completedCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "completed"] },
+        "coinsReward": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "title", "prompt", "category", "petReaction",
+        "summary", "draftText", "steps", "completedCount",
+        "status", "coinsReward", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/PetProfile" },
+      "description": "Owner-isolated private companion profile and legacy business profile."
+    },
+    "/petTasks/{taskId}": {
+      "schema": { "$ref": "#/entities/PetTask" },
+      "description": "Owner-isolated multi-step assistant errands and check-off checklists."
+    }
+  }
+}

@@ -1,0 +1,420 @@
+.pet-viewport-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.pet-stage {
+  position: relative;
+  width: 100%;
+  height: 410px;
+  border-radius: var(--radius-lg);
+  border: var(--border-w) solid var(--border);
+  box-shadow: var(--shadow-tactile);
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  background: linear-gradient(
+    180deg,
+    var(--bg-room-wall-top) 0%,
+    var(--bg-room-wall-bottom) 74%,
+    var(--bg-room-floor) 74%,
+    var(--bg-room-floor) 100%
+  );
+}
+
+/* Swappable Wallpapers */
+.pet-stage[data-wallpaper="grid"] {
+  background-image:
+    linear-gradient(to right, rgba(26, 25, 23, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(26, 25, 23, 0.05) 1px, transparent 1px),
+    linear-gradient(180deg, var(--bg-room-wall-top) 0%, var(--bg-room-wall-bottom) 74%, var(--bg-room-floor) 74%, var(--bg-room-floor) 100%);
+  background-size: 28px 28px, 28px 28px, 100% 100%;
+}
+
+.pet-stage[data-wallpaper="matcha"] {
+  background: linear-gradient(180deg, #EBF3E8 0%, #DAE8D5 74%, #CCB898 74%, #CCB898 100%);
+}
+
+[data-theme="midnight"] .pet-stage[data-wallpaper="matcha"] {
+  background: linear-gradient(180deg, #0D1A15 0%, #12261F 74%, #1A2420 74%, #1A2420 100%);
+}
+
+.pet-stage[data-wallpaper="sunset"] {
+  background: linear-gradient(180deg, #FCECD9 0%, #F7D8C4 74%, #C9A68B 74%, #C9A68B 100%);
+}
+
+[data-theme="midnight"] .pet-stage[data-wallpaper="sunset"] {
+  background: linear-gradient(180deg, #1E1325 0%, #2D192B 74%, #201A24 74%, #201A24 100%);
+}
+
+.pet-stage[data-wallpaper="lavender"] {
+  background: linear-gradient(180deg, #F1EDFC 0%, #E3DCFA 74%, #CCC2B6 74%, #CCC2B6 100%);
+}
+
+[data-theme="midnight"] .pet-stage[data-wallpaper="lavender"] {
+  background: linear-gradient(180deg, #131126 0%, #1D1838 74%, #1E1D2A 74%, #1E1D2A 100%);
+}
+
+.stage-floor {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 26%;
+  border-top: 2px solid var(--bg-room-floor-line);
+  background-image: repeating-linear-gradient(
+    180deg,
+    transparent,
+    transparent 24px,
+    rgba(0, 0, 0, 0.06) 24px,
+    rgba(0, 0, 0, 0.06) 26px
+  );
+  pointer-events: none;
+}
+
+.stage-baseboard {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(74% - 10px);
+  height: 10px;
+  background: rgba(255, 255, 255, 0.42);
+  border-top: 1px solid rgba(0, 0, 0, 0.08);
+  pointer-events: none;
+}
+
+[data-theme="midnight"] .stage-baseboard {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+/* Room Dim Overlay when Lamp is OFF */
+.lamp-overlay {
+  position: absolute;
+  inset: 0;
+  background: var(--lamp-overlay);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.45s ease;
+  z-index: 6;
+}
+
+.lamp-overlay.is-dark {
+  opacity: 1;
+}
+
+/* Room HUD top strip inside viewport */
+.stage-hud {
+  position: absolute;
+  top: 14px;
+  left: 16px;
+  right: 16px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  z-index: 12;
+  pointer-events: none;
+}
+
+.stage-identity {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.stage-name {
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 1rem;
+  color: var(--ink);
+}
+
+.stage-state-label {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-secondary);
+}
+
+.stage-hud.is-dark .stage-name,
+.stage-hud.is-dark .stage-state-label {
+  color: #F4F4F5;
+}
+
+.stage-speech {
+  max-width: 290px;
+  background: var(--bg-elevated);
+  border: var(--border-w) solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-tactile-sm);
+  padding: 0.5rem 0.78rem;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--ink);
+  pointer-events: auto;
+}
+
+/* Props */
+.stage-window {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  top: 44px;
+  width: 196px;
+  height: 122px;
+  border-radius: 12px;
+  border: 3px solid var(--border);
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.window-sky-day {
+  background: linear-gradient(180deg, #9DD2EE 0%, #D9EFFA 100%);
+}
+
+.window-sky-evening {
+  background: linear-gradient(180deg, #E8967B 0%, #F9D2A7 100%);
+}
+
+.window-sky-night {
+  background: linear-gradient(180deg, #10162B 0%, #242E4C 100%);
+}
+
+.window-mullion-v {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  transform: translateX(-50%);
+  background: var(--border);
+}
+
+.window-mullion-h {
+  position: absolute;
+  top: 52%;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: var(--border);
+}
+
+.window-rain {
+  position: absolute;
+  inset: 0;
+  background-image: repeating-linear-gradient(
+    -18deg,
+    transparent,
+    transparent 10px,
+    rgba(255, 255, 255, 0.35) 10px,
+    rgba(255, 255, 255, 0.35) 11.5px
+  );
+  animation: rain-fall 0.8s linear infinite;
+}
+
+@keyframes rain-fall {
+  from { background-position: 0 0; }
+  to { background-position: -14px 28px; }
+}
+
+.stage-desk {
+  position: absolute;
+  left: 26px;
+  bottom: 18%;
+  width: 128px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.stage-plant {
+  position: absolute;
+  right: 112px;
+  bottom: 22%;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.stage-lamp-btn {
+  position: absolute;
+  right: 26px;
+  bottom: 20%;
+  background: none;
+  border: none;
+  padding: 0;
+  z-index: 11;
+  transition: transform 0.15s ease;
+}
+
+.stage-lamp-btn:hover {
+  transform: scale(1.06);
+}
+
+.stage-rug {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 22px;
+  width: 280px;
+  height: 32px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.38);
+  border: 1.5px dashed rgba(26, 25, 23, 0.18);
+  pointer-events: none;
+  z-index: 1;
+}
+
+[data-theme="midnight"] .stage-rug {
+  background: rgba(196, 181, 253, 0.1);
+  border-color: rgba(196, 181, 253, 0.25);
+}
+
+/* Interactive Pet Actor */
+.pet-actor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 132px;
+  height: 132px;
+  margin-left: -66px;
+  margin-top: -116px;
+  z-index: 9;
+  cursor: grab;
+  will-change: transform;
+}
+
+.pet-actor.is-dragging {
+  cursor: grabbing;
+}
+
+/* Toy Ball */
+.toy-ball {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 30px;
+  height: 30px;
+  margin-left: -15px;
+  margin-top: -15px;
+  z-index: 8;
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* Particles */
+.stage-particle {
+  position: absolute;
+  pointer-events: none;
+  z-index: 14;
+  font-weight: 800;
+  font-size: 16px;
+  animation: particle-rise 0.95s ease-out forwards;
+}
+
+@keyframes particle-rise {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(0.7);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% - 56px)) scale(1.25);
+  }
+}
+
+/* Pet idle animations */
+.pet-breathe {
+  animation: breathe 2.8s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+@keyframes breathe {
+  0%, 100% { transform: scaleY(1); }
+  50% { transform: scaleY(0.96); }
+}
+
+.pet-tail-wag {
+  animation: wag 0.9s ease-in-out infinite;
+  transform-origin: 28px 66px;
+}
+
+.pet-tail-fast {
+  animation: wag 0.28s ease-in-out infinite;
+  transform-origin: 28px 66px;
+}
+
+@keyframes wag {
+  0%, 100% { transform: rotate(-10deg); }
+  50% { transform: rotate(14deg); }
+}
+
+.pet-zzz {
+  animation: zzz-float 2.2s ease-out infinite;
+}
+
+@keyframes zzz-float {
+  0% { opacity: 0; transform: translate(0, 0); }
+  30% { opacity: 1; }
+  100% { opacity: 0; transform: translate(10px, -24px); }
+}
+
+.pet-aura-pulse {
+  animation: aura-spin 6s linear infinite;
+  transform-origin: 60px 60px;
+}
+
+@keyframes aura-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* Room Toolbar beneath viewport */
+.stage-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.stage-tip {
+  font-size: 0.75rem;
+  color: var(--ink-muted);
+}
+
+@media (max-width: 620px) {
+  .pet-stage {
+    height: 350px;
+  }
+
+  .stage-window {
+    width: 148px;
+    height: 98px;
+  }
+
+  .stage-desk {
+    left: 12px;
+    width: 96px;
+  }
+
+  .stage-plant {
+    right: 78px;
+  }
+
+  .stage-lamp-btn {
+    right: 12px;
+  }
+
+  .stage-speech {
+    max-width: 195px;
+    font-size: 0.72rem;
+  }
+}

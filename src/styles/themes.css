@@ -1,0 +1,66 @@
+:root,
+[data-theme="cream"] {
+  --bg: #F7F4EF;
+  --bg-elevated: #FFFDF9;
+  --bg-muted: #EFEAE1;
+  --bg-room-wall-top: #FBF8F3;
+  --bg-room-wall-bottom: #EFE8DC;
+  --bg-room-floor: #DFCEB4;
+  --bg-room-floor-line: #C8B18E;
+  --ink: #1A1917;
+  --ink-secondary: #5B574F;
+  --ink-muted: #7C766C;
+  --border: #1A1917;
+  --border-soft: #D6CEC0;
+  --accent: #2D6A4F;
+  --accent-hover: #1E4E38;
+  --accent-soft: #E1EFE6;
+  --accent-ink: #FFFFFF;
+  --accent-2: #D97757;
+  --accent-gem: #7C5CFA;
+  --accent-gem-soft: #EEE9FE;
+  --danger: #B9382C;
+  --warn: #C27803;
+  --border-w: 1.5px;
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --shadow-tactile: 3px 3px 0px #1A1917;
+  --shadow-tactile-sm: 2px 2px 0px #1A1917;
+  --shadow-soft: 0 12px 30px rgba(26, 25, 23, 0.08);
+  --paper-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
+  --lamp-overlay: rgba(16, 18, 28, 0.56);
+  --font-display: ui-rounded, "Hiragino Maru Gothic ProN", "Quicksand", "Nunito", system-ui, -apple-system, sans-serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+[data-theme="midnight"] {
+  --bg: #09090B;
+  --bg-elevated: #121216;
+  --bg-muted: #1A1A22;
+  --bg-room-wall-top: #111118;
+  --bg-room-wall-bottom: #181822;
+  --bg-room-floor: #1F1F2B;
+  --bg-room-floor-line: #2F2F42;
+  --ink: #F4F4F5;
+  --ink-secondary: #B4B4BE;
+  --ink-muted: #7C7C8C;
+  --border: #323242;
+  --border-soft: #242430;
+  --accent: #4ADE80;
+  --accent-hover: #22C55E;
+  --accent-soft: rgba(74, 222, 128, 0.14);
+  --accent-ink: #09090B;
+  --accent-2: #C4B5FD;
+  --accent-gem: #C4B5FD;
+  --accent-gem-soft: rgba(196, 181, 253, 0.16);
+  --danger: #F87171;
+  --warn: #FBBF24;
+  --border-w: 1px;
+  --shadow-tactile: 0 0 0 1px rgba(74, 222, 128, 0.22), 0 10px 28px rgba(0, 0, 0, 0.45);
+  --shadow-tactile-sm: 0 0 0 1px rgba(196, 181, 253, 0.22);
+  --shadow-soft: 0 16px 40px rgba(0, 0, 0, 0.65);
+  --paper-grain: none;
+  --lamp-overlay: rgba(2, 2, 6, 0.68);
+}

@@ -1,0 +1,477 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCurrency(val) {
+      return val is string && val in ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'SGD'];
+    }
+
+    function isValidDateString(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isOptionalDateString(val) {
+      return val is string && (val.size() == 0 || (val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$')));
+    }
+
+    function isValidInvoiceNumber(val) {
+      return val is string && val.size() >= 1 && val.size() <= 40 && val.matches('^[A-Za-z0-9\\-_\\/]+$');
+    }
+
+    function isIntInRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isNumberInRange(val, minVal, maxVal) {
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    function isOwner(ownerId) {
+      return isVerified() && ownerId == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (called on BOTH create and update)
+    // -------------------------------------------------------------------------
+    function isValidPetProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'species', 'personalityMode',
+          'hunger', 'energy', 'mood', 'coins', 'xp', 'level', 'streakDays',
+          'equippedHat', 'roomTheme', 'unlockedItems', 'planTier',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'species', 'personalityMode',
+          'humorLevel', 'cuteSpeech', 'dailyAiUsed', 'dailyAiDate',
+          'hunger', 'energy', 'mood', 'coins', 'xp', 'level', 'streakDays',
+          'equippedHat', 'roomTheme', 'unlockedItems', 'planTier',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 32
+        && data.species is string && data.species in ['shiba', 'cat', 'capy']
+        && data.personalityMode is string && data.personalityMode in ['bestie', 'coach', 'academic']
+        && (!('humorLevel' in data) || (data.humorLevel is string && data.humorLevel in ['cozy', 'witty', 'chaotic']))
+        && (!('cuteSpeech' in data) || (data.cuteSpeech is string && data.cuteSpeech in ['clean', 'kaomoji', 'beeps']))
+        && (!('dailyAiUsed' in data) || isIntInRange(data.dailyAiUsed, 0, 500))
+        && (!('dailyAiDate' in data) || isOptionalDateString(data.dailyAiDate))
+        && isIntInRange(data.hunger, 0, 100)
+        && isIntInRange(data.energy, 0, 100)
+        && isIntInRange(data.mood, 0, 100)
+        && isIntInRange(data.coins, 0, 1000000)
+        && isIntInRange(data.xp, 0, 10000000)
+        && isIntInRange(data.level, 1, 99)
+        && isIntInRange(data.streakDays, 0, 10000)
+        && data.equippedHat is string && data.equippedHat.size() <= 40
+        && data.roomTheme is string && data.roomTheme in ['sunny_loft', 'kyoto_morning', 'rainy_studio']
+        && data.unlockedItems is list && data.unlockedItems.size() <= 30
+        && (data.unlockedItems.size() == 0 || data.unlockedItems[0] is string)
+        && data.planTier is string && data.planTier in ['free', 'companion_plus', 'creator']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPetTask(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'prompt', 'category', 'petReaction',
+          'summary', 'draftText', 'steps', 'completedCount',
+          'status', 'coinsReward', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'prompt', 'category', 'petReaction',
+          'summary', 'draftText', 'steps', 'completedCount',
+          'status', 'coinsReward', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 800
+        && data.category is string && data.category in ['errand', 'message', 'planning', 'study', 'money', 'wellness']
+        && data.petReaction is string && data.petReaction.size() <= 200
+        && data.summary is string && data.summary.size() <= 400
+        && data.draftText is string && data.draftText.size() <= 3000
+        && data.steps is list && data.steps.size() >= 1 && data.steps.size() <= 10
+        && data.steps[0] is map
+        && isIntInRange(data.completedCount, 0, data.steps.size())
+        && data.status is string && data.status in ['active', 'completed']
+        && isIntInRange(data.coinsReward, 1, 200)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBusinessProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'businessName', 'contactEmail', 'taxId',
+          'defaultCurrency', 'defaultLateFeeRate', 'defaultPaymentTermsDays',
+          'paymentInstructions', 'selectedPlan', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'businessName', 'contactEmail', 'taxId',
+          'defaultCurrency', 'defaultLateFeeRate', 'defaultPaymentTermsDays',
+          'paymentInstructions', 'selectedPlan', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120
+        && data.contactEmail is string && data.contactEmail.size() <= 160
+        && data.taxId is string && data.taxId.size() <= 40
+        && isValidCurrency(data.defaultCurrency)
+        && isNumberInRange(data.defaultLateFeeRate, 0, 36)
+        && isIntInRange(data.defaultPaymentTermsDays, 0, 180)
+        && data.paymentInstructions is string && data.paymentInstructions.size() <= 800
+        && data.selectedPlan is string && data.selectedPlan in ['starter', 'pro', 'recovery']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClient(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'company', 'email', 'phone',
+          'notes', 'paymentTermsDays', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'company', 'email', 'phone',
+          'notes', 'paymentTermsDays', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.company is string && data.company.size() <= 120
+        && data.email is string && data.email.size() <= 160
+        && data.phone is string && data.phone.size() <= 40
+        && data.notes is string && data.notes.size() <= 600
+        && isIntInRange(data.paymentTermsDays, 0, 180)
+        && data.status is string && data.status in ['active', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll([
+          'ownerId', 'clientId', 'clientName', 'invoiceNumber', 'description',
+          'currency', 'amountCents', 'amountPaidCents', 'lateFeeRateAnnual',
+          'issueDate', 'dueDate', 'status', 'escalationStage',
+          'lastNoticeSentAt', 'installmentsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'clientId', 'clientName', 'invoiceNumber', 'description',
+          'currency', 'amountCents', 'amountPaidCents', 'lateFeeRateAnnual',
+          'issueDate', 'dueDate', 'status', 'escalationStage',
+          'lastNoticeSentAt', 'installmentsCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.clientId)
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120
+        && isValidInvoiceNumber(data.invoiceNumber)
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 400
+        && isValidCurrency(data.currency)
+        && isIntInRange(data.amountCents, 100, 1000000000)
+        && isIntInRange(data.amountPaidCents, 0, data.amountCents)
+        && isNumberInRange(data.lateFeeRateAnnual, 0, 36)
+        && isValidDateString(data.issueDate)
+        && isValidDateString(data.dueDate)
+        && data.status is string && data.status in ['draft', 'sent', 'overdue', 'payment_plan', 'paid', 'written_off']
+        && isIntInRange(data.escalationStage, 0, 4)
+        && isOptionalDateString(data.lastNoticeSentAt)
+        && isIntInRange(data.installmentsCount, 0, 24)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRecoveryNotice(data, invoiceId) {
+      return data.keys().hasAll([
+          'ownerId', 'invoiceId', 'stage', 'channel', 'subject', 'body', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'invoiceId', 'stage', 'channel', 'subject', 'body', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.invoiceId)
+        && data.invoiceId == invoiceId
+        && isIntInRange(data.stage, 1, 4)
+        && data.channel is string && data.channel in ['email', 'letter', 'sms', 'portal']
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 200
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 4000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPaymentRecord(data, invoiceId) {
+      return data.keys().hasAll([
+          'ownerId', 'invoiceId', 'amountCents', 'method', 'paidDate', 'reference', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'invoiceId', 'amountCents', 'method', 'paidDate', 'reference', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.invoiceId)
+        && data.invoiceId == invoiceId
+        && isIntInRange(data.amountCents, 1, 1000000000)
+        && data.method is string && data.method in ['ach', 'wire', 'card', 'check', 'cash', 'other']
+        && isValidDateString(data.paidDate)
+        && data.reference is string && data.reference.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidExpense(data) {
+      return data.keys().hasAll([
+          'ownerId', 'vendor', 'category', 'monthlyCostCents', 'billingCycle',
+          'renewalDate', 'utilization', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'vendor', 'category', 'monthlyCostCents', 'billingCycle',
+          'renewalDate', 'utilization', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.vendor is string && data.vendor.size() >= 1 && data.vendor.size() <= 120
+        && data.category is string && data.category in ['software', 'hosting', 'marketing', 'contractor', 'office', 'insurance', 'other']
+        && isIntInRange(data.monthlyCostCents, 0, 100000000)
+        && data.billingCycle is string && data.billingCycle in ['monthly', 'annual']
+        && isValidDateString(data.renewalDate)
+        && data.utilization is string && data.utilization in ['essential', 'review', 'redundant']
+        && data.status is string && data.status in ['active', 'flagged', 'canceled']
+        && data.notes is string && data.notes.size() <= 400
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId}/private/{docId} — Owner-isolated private docs (profile, pet)
+    // -------------------------------------------------------------------------
+    match /users/{userId}/private/{docId} {
+      allow get: if isVerified() && isValidId(userId) && isValidId(docId) && userId == request.auth.uid;
+      allow list: if isVerified() && userId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidId(docId)
+        && userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (docId == 'profile' && isValidBusinessProfile(incoming())) ||
+          (docId == 'pet' && isValidPetProfile(incoming()))
+        );
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidId(docId)
+        && userId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (docId == 'profile'
+            && isValidBusinessProfile(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'businessName', 'contactEmail', 'taxId', 'defaultCurrency',
+              'defaultLateFeeRate', 'defaultPaymentTermsDays',
+              'paymentInstructions', 'selectedPlan', 'updatedAt'
+            ])) ||
+          (docId == 'pet'
+            && isValidPetProfile(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'species', 'personalityMode',
+              'humorLevel', 'cuteSpeech', 'dailyAiUsed', 'dailyAiDate',
+              'hunger', 'energy', 'mood', 'coins', 'xp', 'level', 'streakDays',
+              'equippedHat', 'roomTheme', 'unlockedItems', 'planTier', 'updatedAt'
+            ]))
+        );
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /petTasks/{taskId} — Owner-isolated multi-step companion errands
+    // -------------------------------------------------------------------------
+    match /petTasks/{taskId} {
+      allow get: if isVerified() && isValidId(taskId) && isOwner(existing().ownerId);
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(taskId)
+        && isValidPetTask(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(taskId)
+        && isValidPetTask(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'completed'
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'steps', 'completedCount', 'status', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(taskId) && isOwner(existing().ownerId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Legacy ClearDue collections (kept intact and secured)
+    // -------------------------------------------------------------------------
+    match /clients/{clientId} {
+      allow get: if isVerified() && isValidId(clientId) && isOwner(existing().ownerId);
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(clientId)
+        && isValidClient(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(clientId)
+        && isValidClient(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'company', 'email', 'phone', 'notes',
+          'paymentTermsDays', 'status', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(clientId) && isOwner(existing().ownerId);
+    }
+
+    match /invoices/{invoiceId} {
+      allow get: if isVerified() && isValidId(invoiceId) && isOwner(existing().ownerId);
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(invoiceId)
+        && isValidInvoice(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/clients/$(incoming().clientId))
+        && get(/databases/$(database)/documents/clients/$(incoming().clientId)).data.ownerId == request.auth.uid;
+      allow update: if isVerified()
+        && isValidId(invoiceId)
+        && isValidInvoice(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().clientId == existing().clientId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && !(existing().status in ['paid', 'written_off'])
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly([
+            'description', 'dueDate', 'lateFeeRateAnnual', 'updatedAt'
+          ])) ||
+          (incoming().escalationStage >= existing().escalationStage
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'escalationStage', 'lastNoticeSentAt', 'status', 'updatedAt'
+            ])
+            && incoming().status in ['sent', 'overdue', 'payment_plan']) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'installmentsCount', 'updatedAt'
+          ])
+            && incoming().status == 'payment_plan'
+            && incoming().installmentsCount >= 2) ||
+          (incoming().amountPaidCents > existing().amountPaidCents
+            && incoming().amountPaidCents <= existing().amountCents
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'amountPaidCents', 'status', 'updatedAt'
+            ])
+            && (
+              (incoming().amountPaidCents == incoming().amountCents && incoming().status == 'paid') ||
+              (incoming().amountPaidCents < incoming().amountCents && incoming().status in ['sent', 'overdue', 'payment_plan'])
+            )) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && incoming().status in ['sent', 'overdue', 'written_off'])
+        );
+      allow delete: if isVerified()
+        && isValidId(invoiceId)
+        && isOwner(existing().ownerId)
+        && existing().status == 'draft'
+        && existing().amountPaidCents == 0;
+
+      match /notices/{noticeId} {
+        allow get: if isVerified()
+          && isValidId(invoiceId)
+          && isValidId(noticeId)
+          && isOwner(existing().ownerId);
+        allow list: if isVerified()
+          && existing().ownerId == request.auth.uid;
+        allow create: if isVerified()
+          && isValidId(invoiceId)
+          && isValidId(noticeId)
+          && isValidRecoveryNotice(incoming(), invoiceId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/invoices/$(invoiceId))
+          && get(/databases/$(database)/documents/invoices/$(invoiceId)).data.ownerId == request.auth.uid
+          && !(get(/databases/$(database)/documents/invoices/$(invoiceId)).data.status in ['paid', 'written_off']);
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /payments/{paymentId} {
+        allow get: if isVerified()
+          && isValidId(invoiceId)
+          && isValidId(paymentId)
+          && isOwner(existing().ownerId);
+        allow list: if isVerified()
+          && existing().ownerId == request.auth.uid;
+        allow create: if isVerified()
+          && isValidId(invoiceId)
+          && isValidId(paymentId)
+          && isValidPaymentRecord(incoming(), invoiceId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/invoices/$(invoiceId))
+          && get(/databases/$(database)/documents/invoices/$(invoiceId)).data.ownerId == request.auth.uid
+          && !(get(/databases/$(database)/documents/invoices/$(invoiceId)).data.status in ['paid', 'written_off'])
+          && getAfter(/databases/$(database)/documents/invoices/$(invoiceId)).data.amountPaidCents
+            == get(/databases/$(database)/documents/invoices/$(invoiceId)).data.amountPaidCents + incoming().amountCents;
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    match /expenses/{expenseId} {
+      allow get: if isVerified() && isValidId(expenseId) && isOwner(existing().ownerId);
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(expenseId)
+        && isValidExpense(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(expenseId)
+        && isValidExpense(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'vendor', 'category', 'monthlyCostCents', 'billingCycle',
+          'renewalDate', 'utilization', 'status', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(expenseId) && isOwner(existing().ownerId);
+    }
+  }
+}
