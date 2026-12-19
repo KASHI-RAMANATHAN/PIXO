@@ -97,6 +97,8 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
   const [downloadToast, setDownloadToast] = useState('');
   const toastTimerRef = useRef(null);
 
+  const [selectedPlatform, setSelectedPlatform] = useState(() => (os === 'macos' ? 'macos' : 'windows'));
+
   const displayName = (petConfig?.petName || '').trim() || 'Bit';
   const safeSlug = buildSafeSlug(displayName);
   const petType = SPRITES[petConfig?.petType] ? petConfig.petType : 'bitbot';
@@ -284,17 +286,20 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
     toastTimerRef.current = window.setTimeout(() => setDownloadToast(''), 4500);
   };
 
+  const downloadFilename = (() => {
+    const customSlug = (petConfig?.petName || '').trim().replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const baseName = customSlug ? customSlug : 'Pixo';
+    const extension = selectedPlatform === 'macos' ? 'dmg' : 'exe';
+    return `${baseName}_PIXO.${extension}`;
+  })();
+
   const triggerInstallerDownload = () => {
-    const isMac =
-      typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.userAgent);
+    const isMac = selectedPlatform === 'macos';
     const downloadUrl = isMac ? RELEASE_MACOS_URL : RELEASE_WINDOWS_URL;
-    const installerName = isMac
-      ? 'DeskPet_0.1.0_aarch64.dmg'
-      : 'DeskPet_0.1.0_x64-setup.exe';
 
     const a = document.createElement('a');
     a.href = downloadUrl;
-    a.download = installerName;
+    a.download = downloadFilename;
     a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
@@ -302,8 +307,8 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
 
     showToastMessage(
       isMac
-        ? `Downloading ${installerName} — 1-click install (open .dmg & drag to Applications).`
-        : `Downloading ${installerName} — 1-click install (if Windows SmartScreen shows, click "More info" → "Run anyway").`
+        ? `Downloading ${downloadFilename} — 1-click install (open .dmg & drag to Applications).`
+        : `Downloading ${downloadFilename} — 1-click install (if Windows SmartScreen shows, click "More info" → "Run anyway").`
     );
   };
 
@@ -380,7 +385,7 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
             </h1>
 
             <p className="hero__sub">
-              It lives on your taskbar. It organizes messy folders, runs focus timers, summarizes your clipboard, and matches your vibe. 6 megabytes. No account. Just your own small friend.
+              It lives on your taskbar. It organizes messy folders, runs focus timers, summarizes your clipboard, and matches your vibe. Under 10 megabytes. No account. Just your own small friend.
             </p>
 
             <div className="stage-wrap">
@@ -539,9 +544,9 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
 
           <section className="specs">
             <div className="specs__cell">
-              <div className="specs__num">6.2<em>MB</em></div>
-              <div className="specs__label">Total download size</div>
-            </div>
+                  <div className="specs__num">&lt; 10<em>MB</em></div>
+                  <div className="specs__label">Total download size</div>
+                </div>
             <div className="specs__cell">
               <div className="specs__num">0.4<em>s</em></div>
               <div className="specs__label">Cold start to first squeak</div>

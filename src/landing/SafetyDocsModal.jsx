@@ -38,7 +38,7 @@ export default function SafetyDocsModal({ open, onClose }) {
             <span className="dl-modal__eyebrow">SECURITY, PRIVACY &amp; LOCAL-FIRST ARCHITECTURE</span>
             <h3 className="dl-modal__title">Local-first by design. Zero snooping.</h3>
             <p className="safety-modal__sub">
-              Engineered as a ~6 MB native Tauri v2 (Rust) binary with strict boundaries on what the companion can and cannot touch.
+              Engineered as a &lt; 10 MB native Tauri v2 (Rust) binary with strict boundaries on what the companion can and cannot touch.
             </p>
           </div>
           <button
