@@ -6,6 +6,10 @@
 // - mail <email> <subj>   -> Gmail compose URL + mailto: fallback link
 
 import { isSafeHttpUrl, isTauriEnv, openSafeUrl } from '../desktop/tauriBridge';
+import launcherRegistry from '../shared/launcherRegistry.json';
+
+export const URL_ALIASES = launcherRegistry.urlAliases;
+export const APP_ALIASES = launcherRegistry.appAliases;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -19,39 +23,13 @@ export function isAllowedExternalUrl(raw) {
 }
 
 /**
- * Opens an allowlisted external URL via:
- * 1) Tauri v2 opener plugin (`plugin:opener|open_url`) if present
- * 2) Existing safe Rust `open_safe_url` command in Tauri
- * 3) Safe browser anchor navigation (no window.open popup blocking)
+ * Opens an allowlisted external URL through the single safe Rust path
+ * (`open_safe_url`), or a safe browser anchor in web preview.
  */
 export async function openViaOpener(rawUrl) {
   const url = String(rawUrl || '').trim();
   if (!isAllowedExternalUrl(url)) return false;
-
-  if (isTauriEnv()) {
-    const invoke = window.__TAURI_INTERNALS__?.invoke;
-    if (typeof invoke === 'function') {
-      try {
-        await invoke('plugin:opener|open_url', { url });
-        return true;
-      } catch {
-        // Fallback to our safe Rust command below
-      }
-    }
-    return openSafeUrl(url);
-  }
-
-  // Safe browser fallback via temporary anchor element (noopener noreferrer)
-  const a = document.createElement('a');
-  a.href = url;
-  if (!/^mailto:/i.test(url)) {
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
-  }
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  return true;
+  return openSafeUrl(url);
 }
 
 /**
@@ -139,27 +117,9 @@ export function matchLocalCommand(rawInput) {
 }
 
 /**
- * Parses `find <query>` or `open <query>` into a zero-token local file search route.
+ * Parses `find <query>` or `open <query>` into a zero-token local route.
  * Skips bare URLs/mailto URIs on `open` so explicit links aren't treated as filenames.
  */
-const WEB_APP_MAP = {
-  youtube: 'https://www.youtube.com',
-  yt: 'https://www.youtube.com',
-  google: 'https://www.google.com',
-  gmail: 'https://mail.google.com',
-  mail: 'https://mail.google.com',
-  github: 'https://github.com',
-  chatgpt: 'https://chatgpt.com',
-  spotify: 'https://open.spotify.com',
-  whatsapp: 'https://web.whatsapp.com',
-  netflix: 'https://www.netflix.com',
-  reddit: 'https://www.reddit.com',
-  linkedin: 'https://www.linkedin.com',
-  instagram: 'https://www.instagram.com',
-  ig: 'https://www.instagram.com',
-  twitter: 'https://x.com',
-  x: 'https://x.com',
-};
 
 const LOCAL_FILE_EXT_RE = /\.(pdf|txt|docx?|py|js|ts|jsx|tsx|css|html|json|md|xml|yaml|yml|exe|dll|bin|zip|tar|gz|rar|7z|rar|gif|jpg|jpeg|png|webp|bmp|svg|ico|mp3|mp4|mov|avi|mkv|webm|wav|ogg|flac|ttf|otf|woff|woff2|eot|csv|sqlite)$/i;
 
@@ -188,17 +148,25 @@ function levenshtein(a, b) {
   return prev[m];
 }
 
-function maybeResolveWebApp(raw) {
-  const normalized = raw.toLowerCase().trim();
-  if (WEB_APP_MAP[normalized]) return WEB_APP_MAP[normalized];
+export function maybeResolveWebApp(raw) {
+  const normalized = String(raw || '').toLowerCase().trim();
+  if (URL_ALIASES[normalized]) return URL_ALIASES[normalized];
   if (normalized.length < 5) return null;
-  for (const word of Object.keys(WEB_APP_MAP)) {
+  for (const word of Object.keys(URL_ALIASES)) {
     if (word.length >= normalized.length - 1 && word.length <= normalized.length + 1) {
       const dist = levenshtein(normalized, word);
-      if (dist <= 1) return WEB_APP_MAP[word];
+      if (dist <= 1) return URL_ALIASES[word];
     }
   }
   return null;
+}
+
+export function resolveAppAlias(raw) {
+  const normalized = String(raw || '').toLowerCase().trim();
+  if (!normalized) return null;
+  const executable = APP_ALIASES[normalized];
+  if (!executable) return null;
+  return { alias: normalized, executable };
 }
 
 function normalizeTargetAsUrl(raw) {
@@ -271,6 +239,20 @@ export function matchFileCommand(rawInput) {
         kind: 'local',
         headline: `Open ${url}`,
         detail: `Opened ${url} in your browser.`,
+      };
+    }
+    const appAlias = resolveAppAlias(rawQuery);
+    if (appAlias) {
+      return {
+        id: 'open_app',
+        verb,
+        query: rawQuery,
+        app: appAlias.executable,
+        alias: appAlias.alias,
+        badge: '0 TOKENS • LOCAL',
+        kind: 'local',
+        headline: `Open ${rawQuery}`,
+        detail: `Opened ${rawQuery} on your desktop.`,
       };
     }
   }

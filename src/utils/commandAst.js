@@ -3,28 +3,17 @@
 // Executes exact 0-token local commands immediately before touching the network.
 
 import { searchUserFiles, openPathViaOpener, readLocalDocument } from '../desktop/tauriBridge';
-import { openViaOpener, matchCoffeeCommand, matchCompressCommand, matchEyedropperCommand, matchGrepCommand, matchOfflineMacroCommand, matchNotepadCommand, matchSummarizeCommand, matchLocalCommand, matchFileCommand } from './localRouter';
+import { openViaOpener, maybeResolveWebApp, resolveAppAlias, matchCoffeeCommand, matchCompressCommand, matchEyedropperCommand, matchGrepCommand, matchOfflineMacroCommand, matchNotepadCommand, matchSummarizeCommand, matchLocalCommand, matchFileCommand } from './localRouter';
 
-// Web app resolution map (exact + fuzzy)
-const WEB_APP_MAP = {
-  youtube: 'https://www.youtube.com',
-  yt: 'https://www.youtube.com',
-  google: 'https://www.google.com',
-  gmail: 'https://mail.google.com',
-  mail: 'https://mail.google.com',
-  github: 'https://github.com',
-  chatgpt: 'https://chatgpt.com',
-  spotify: 'https://open.spotify.com',
-  whatsapp: 'https://web.whatsapp.com',
-  netflix: 'https://www.netflix.com',
-  reddit: 'https://www.reddit.com',
-  linkedin: 'https://www.linkedin.com',
-  instagram: 'https://www.instagram.com',
-  ig: 'https://www.instagram.com',
-  twitter: 'https://x.com',
-  x: 'https://x.com',
-  vscode: 'vscode',
-};
+/** Max chars to send to the AI for a fix-code request. Kept modest so the
+ * measured-savings claim in the result card stays honest.
+ */
+export const FIX_CODE_MAX_SEND_CHARS = 4000;
+
+/** When Acorn fails to parse (dynamic-import failure, unsupported syntax, etc.)
+ * we fall back to a capped text snippet instead of the full clipboard.
+ */
+export const FIX_CODE_AST_FALLBACK_MAX_CHARS = 1200;
 
 // 0-token ultra-fast commands that execute immediately
 const FAST_COMMANDS = new Set(['/creator', 'panic clean', 'locked in', 'lock in']);
@@ -48,7 +37,7 @@ export function tokenizeCommand(rawInput) {
   if (firstSpace === -1) {
     // Single word - could be a web app or verb
     const appUrl = resolveWebApp(trimmed);
-    if (appUrl) {
+    if (appUrl || resolveAppAlias(trimmed)) {
       return { verb: 'open', args: trimmed, normalized: trimmed.toLowerCase() };
     }
     return { verb: trimmed.toLowerCase(), args: '', normalized: trimmed.toLowerCase() };
@@ -62,44 +51,10 @@ export function tokenizeCommand(rawInput) {
 }
 
 /**
- * Resolve a single word to a web app URL if it's a known app.
+ * Resolve a single word to a web app URL if it's a known alias.
  */
-function resolveWebApp(word) {
-  const normalized = word.toLowerCase().trim();
-  if (WEB_APP_MAP[normalized]) return WEB_APP_MAP[normalized];
-
-  // Fuzzy match for short words
-  if (normalized.length < 5) return null;
-  for (const [key, url] of Object.entries(WEB_APP_MAP)) {
-    if (key.length >= normalized.length - 1 && key.length <= normalized.length + 1) {
-      if (levenshtein(normalized, key) <= 1) return url;
-    }
-  }
-  return null;
-}
-
-/**
- * Levenshtein distance for fuzzy matching.
- */
-function levenshtein(a, b) {
-  const n = a.length;
-  const m = b.length;
-  if (n === 0) return m;
-  if (m === 0) return n;
-  const prev = new Array(m + 1);
-  const curr = new Array(m + 1);
-  for (let j = 0; j <= m; j += 1) prev[j] = j;
-  for (let i = 1; i <= n; i += 1) {
-    curr[0] = i;
-    for (let j = 1; j <= m; j += 1) {
-      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
-      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
-    }
-    const tmp = prev;
-    prev.length = 0;
-    prev.push.apply(prev, curr);
-  }
-  return prev[m];
+export function resolveWebApp(word) {
+  return maybeResolveWebApp(word);
 }
 
 /**
@@ -127,11 +82,15 @@ export async function executeFastCommand(token) {
     return { executed: false };
   }
 
-  // open <app/site/file> - resolve web apps or fall back to file search
+  // open <app/site/file> - resolve aliases or fall back to file search
   if (token.verb === 'open' || token.verb === 'launch' || token.verb === 'go to') {
     const appUrl = resolveWebApp(token.args);
     if (appUrl) {
       return { executed: true, type: 'open_web', url: appUrl, label: token.args };
+    }
+    const appAlias = resolveAppAlias(token.args);
+    if (appAlias) {
+      return { executed: true, type: 'open_app', app: appAlias.executable, alias: appAlias.alias, label: token.args };
     }
 
     // Try as URL
@@ -214,10 +173,9 @@ export async function executeFastCommand(token) {
 /**
  * Normalize file/folder query for searching (case, underscores, hyphens).
  */
-function normalizeFileQuery(query) {
-  return query
-    .replace(/_/g, ' ')
-    .replace(/-/g, ' ')
+export function normalizeFileQuery(query) {
+  return String(query || '')
+    .replace(/[_\-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -246,78 +204,149 @@ function normalizeUrl(raw) {
 
 /**
  * Parse code with acorn AST and extract relevant function/block or syntax error.
- * Returns { success: true, node, code } or { success: false, error, line, column }.
+ * Supports JSX/TS syntax plugins when available.
+ *
+ * Returns:
+ *   - { success: true, node, code, range } when a targetFunction is found
+ *   - { success: true, ast, code } for full-AST inspection
+ *   - { success: false, error, line, column, offset, snippet } on syntax error
+ *   - { success: false, error: 'acorn not available' } when acorn cannot be loaded
+ *
+ * When Acorn itself cannot be imported (dynamic-import failure), we fall back to
+ * a capped text snippet so the caller can still make a measured-savings claim.
  */
-export function parseCodeWithAst(code, options = {}) {
+export async function parseCodeWithAst(code, options = {}) {
   const acorn = awaitImportAcorn();
   if (!acorn) {
-    return { success: false, error: 'acorn not available' };
+    // Dynamic-import failure: return a capped-text fallback so the caller can
+    // still send a small, measured slice instead of the full clipboard.
+    const capped = code && code.length > FIX_CODE_AST_FALLBACK_MAX_CHARS
+      ? code.slice(0, FIX_CODE_AST_FALLBACK_MAX_CHARS) + '\n...[truncated]'
+      : code;
+    return {
+      success: false,
+      error: 'acorn not available',
+      fallbackSnippet: capped,
+      originalLength: code.length,
+      sentLength: capped ? capped.length : 0,
+    };
+  }
+
+  // Build parser options: always request locations for error spans and node ranges.
+  const parserOpts = {
+    ecmaVersion: 'latest',
+    sourceType: 'module',
+    locations: true,
+    ...options,
+  };
+
+  // Try with JSX plugin if the caller hints at JSX/React code (heuristic: <div or JSX tags).
+  const looksLikeJsx =
+    typeof code === 'string' &&
+    /<[a-zA-Z][^>]*>|<\/[a-zA-Z][^>]*>/.test(code);
+  if (looksLikeJsx) {
+    const acornJsx = await importAcornJsx();
+    if (acornJsx) {
+      parserOpts.plugins = parserOpts.plugins ? [...parserOpts.plugins, 'jsx'] : ['jsx'];
+      // acorn-jsx 5.x on acorn 8 exposes .parse with the plugin already wired when
+      // imported via the compat shim; if it does not, fall back to vanilla acorn below.
+      try {
+        const ast = acornJsx.parse(code, parserOpts);
+        return buildAstResult(ast, code, options);
+      } catch (jsxErr) {
+        // JSX plugin failed (e.g. acorn version mismatch); fall through to vanilla acorn.
+      }
+    }
   }
 
   try {
-    const ast = acorn.parse(code, {
-      ecmaVersion: 'latest',
-      sourceType: 'module',
-      locations: true,
-      ...options,
-    });
-
-    // If there's a specific function/identifier to find, extract just that node
-    if (options.targetFunction) {
-      const node = findFunctionNode(ast, options.targetFunction);
-      if (node) {
-        const start = node.start;
-        const end = node.end;
-        return {
-          success: true,
-          node,
-          code: code.slice(start, end),
-          range: { start, end },
-        };
-      }
-    }
-
-    // Return the full AST for general inspection
-    return { success: true, ast, code };
+    const ast = acorn.parse(code, parserOpts);
+    return buildAstResult(ast, code, options);
   } catch (err) {
-    // Syntax error - extract line/column
-    if (err.message && /at position (\d+) col (\d+)/i.test(err.message)) {
-      const posMatch = err.message.match(/at position (\d+) col (\d+)/i);
-      const lineMatch = err.message.match(/Line (\d+), column (\d+)/i);
+    return buildSyntaxErrorResult(err, code);
+  }
+}
 
-      let line = 1;
-      let column = 1;
-      let offset = 0;
-
-      if (posMatch) {
-        offset = parseInt(posMatch[1], 10);
-        column = parseInt(posMatch[2], 10);
-        // Calculate line from offset
-        const lines = code.slice(0, offset).split('\n');
-        line = lines.length;
-      } else if (lineMatch) {
-        line = parseInt(lineMatch[1], 10);
-        column = parseInt(lineMatch[2], 10);
-        // Calculate offset from line/column
-        const lines = code.split('\n');
-        let offsetCalc = 0;
-        for (let i = 0; i < Math.min(line - 1, lines.length); i++) {
-          offsetCalc += lines[i].length + 1;
-        }
-        offset = offsetCalc + column - 1;
-      }
-
+/** Turn a successfully-parsed AST into the standard result shape.
+ * If a targetFunction was requested, extract only that node and its source range.
+ */
+function buildAstResult(ast, code, options = {}) {
+  if (options.targetFunction) {
+    const node = findFunctionNode(ast, options.targetFunction);
+    if (node) {
+      const { start, end } = node;
+      const extracted = code.slice(start, end);
       return {
-        success: false,
-        error: err.message,
-        line,
-        column,
-        offset,
-        snippet: code.slice(Math.max(0, offset - 50), Math.min(code.length, offset + 50)),
+        success: true,
+        node,
+        code: extracted,
+        range: { start, end },
+        originalLength: code.length,
+        sentLength: extracted.length,
       };
     }
+    // Target function not found: still return AST for diagnostics.
+  }
+  return { success: true, ast, code, originalLength: code.length, sentLength: code.length };
+}
 
-    return { success: false, error: err.message };
+/** Extract a useful error result from an Acorn parse failure.
+ * Includes a local error-span snippet (bounded) so the caller can show where
+ * the parser choked without sending the whole file.
+ */
+function buildSyntaxErrorResult(err, code) {
+  const msg = err && typeof err.message === 'string' ? err.message : String(err || 'Syntax error');
+  let line = 1;
+  let column = 1;
+  let offset = 0;
+
+  const posMatch = msg.match(/at position (\d+) col (\d+)/i);
+  const lineMatch = msg.match(/Line (\d+), column (\d+)/i);
+
+  if (posMatch) {
+    offset = parseInt(posMatch[1], 10);
+    column = parseInt(posMatch[2], 10);
+    const lines = code.slice(0, offset).split('\n');
+    line = lines.length;
+  } else if (lineMatch) {
+    line = parseInt(lineMatch[1], 10);
+    column = parseInt(lineMatch[2], 10);
+    const lines = code.split('\n');
+    let offsetCalc = 0;
+    for (let i = 0; i < Math.min(line - 1, lines.length); i++) {
+      offsetCalc += lines[i].length + 1;
+    }
+    offset = offsetCalc + column - 1;
+  }
+
+  const spanBefore = 40;
+  const spanAfter = 60;
+  const snippetStart = Math.max(0, offset - spanBefore);
+  const snippetEnd = Math.min(code.length, offset + spanAfter);
+  const snippet = code.slice(snippetStart, snippetEnd);
+
+  return {
+    success: false,
+    error: msg,
+    line,
+    column,
+    offset,
+    snippet,
+    snippetRange: { start: snippetStart, end: snippetEnd },
+    originalLength: code.length,
+    sentLength: snippet.length,
+  };
+}
+
+/** Best-effort import of acorn-jsx for JSX/TS syntax support.
+ * Returns the module (or null) — the caller decides how to use it.
+ */
+async function importAcornJsx() {
+  try {
+    // acorn-jsx 5.x works as a plugin source for acorn 8.
+    return await import('acorn-jsx');
+  } catch {
+    return null;
   }
 }
 

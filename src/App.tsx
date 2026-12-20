@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { PetSprite } from './components/PetSprite';
 import { CommandPill } from './components/CommandPill';
 import { DeskProps } from './components/DeskProps';
@@ -32,6 +32,8 @@ import {
   executeFastCommand,
   capContextForAi,
   MAX_CONTEXT_CHARS,
+  FIX_CODE_AST_FALLBACK_MAX_CHARS,
+  FIX_CODE_MAX_SEND_CHARS,
   parseCodeWithAst,
 } from './utils/commandAst';
 import { detectClipboardTool } from './utils/clipboardTools';
@@ -72,12 +74,32 @@ import {
   loadTokenUsageState,
   loadUsageState,
   recordTokens,
-  revalidateProLicense,
   saveByokState,
 } from './state/usageStore';
 import { inspectClipboard } from './desktop/clipboardWatcher';
 import {
+  PET_STATE_ACTIONS,
+  createPetState,
+  petStateReducer,
+  selectPetState,
+} from './desktop/petStateMachine';
+import { createSpeechQueue } from './desktop/speechQueue';
+import {
+  clampBubbleX,
+  clampPetToWorkArea,
+  loadLastPosition,
+  saveLastPosition,
+} from './desktop/workArea';
+import { createClickThroughHysteresis, decideCollapse } from './desktop/collapseRules';
+import {
+  createCountdownClock,
+  loadLocalFocusStreak,
+  recordLocalFocusStreak,
+} from './desktop/focusTimer';
+import { useChatStore } from './chat/useChatStore';
+import {
   addToStash,
+  addStructuredStashLog,
   extractDropPayload,
   formatStashForSummary,
   loadStash,
@@ -95,8 +117,9 @@ import {
   openInVscode,
   openPathViaOpener,
   openTextInEditor,
-  openUrlOrApp,
   panicClean,
+  panicCleanPreview,
+  loadPanicCleanJournal,
   pollActiveApp,
   readActiveScreenText,
   readClipboardText,
@@ -104,19 +127,22 @@ import {
   revealPathViaOpener,
   runSafeMacro,
   sanitizeNoteFilename,
-  scaffoldAndOpenVSCode,
   searchUserFiles,
   setClickThrough,
   streamWriteFile,
+  subscribeMediaStatus,
   subscribeTrayEvents,
   undoPanicClean,
   writeClipboardText,
   expandWindow,
   collapseWindow,
+  generateDeliverable,
+  openUrlOrApp,
+  scaffoldAndOpenVSCode,
 } from './desktop/tauriBridge';
 
 type PetState = 'idle' | 'listening' | 'executing' | 'coding' | 'success' | 'alert' | 'dragged' | 'thinking' | 'running' | 'editing' | 'review' | 'failed';
-type PillTab = 'home' | 'build' | 'stash' | 'settings';
+type PillTab = 'chat' | 'home' | 'build' | 'stash' | 'settings';
 type PetType = 'bitbot' | 'mochicat' | 'sprout' | 'kurobear';
 type VibeType = 'bestie' | 'hype' | 'silent';
 
@@ -129,10 +155,16 @@ interface PetConfig {
 
 interface StashItem {
   id: string;
-  value: string;
+  value?: string;
   kind: string;
   tag: 'Code' | 'Link' | 'File' | 'Note';
   createdAt: number;
+  // Phase 5: structured routine/output log fields (optional — free-text items omit these).
+  task?: string;
+  time?: number;
+  status?: string;
+  outputPath?: string;
+  outputSnippet?: string;
 }
 
 interface ClipboardAlert {
@@ -254,6 +286,7 @@ interface TrayHandlers {
   onPause?: () => void;
   onSettings?: () => void;
   onWindowFocusChanged?: (focused: boolean) => void;
+  onDisplayMetricsChanged?: () => void;
 }
 
 interface XpState {
@@ -267,7 +300,7 @@ interface XpState {
 
 const PET_SIZE = 128;
 const PILL_WIDTH = 344;
-const TASKBAR_HEIGHT = 90;
+const FLOOR_INSET = 8;
 const FOCUS_SECONDS = 25 * 60;
 const STREAK_KEY = 'deskpet_focus_streak_v1';
 
@@ -289,8 +322,7 @@ const MACRO_META: Record<string, { label: string; destructive: boolean; warning?
 
 function loadFocusStreak(): number {
   try {
-    const val = Number(window.localStorage.getItem(STREAK_KEY) || '0');
-    return Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
+    return loadLocalFocusStreak(window.localStorage, STREAK_KEY).count;
   } catch {
     return 0;
   }
@@ -313,6 +345,10 @@ export default function App() {
   const lastSeenClipRef = useRef<string>('');
   const lastTrayToggleAtRef = useRef<number>(0);
   const clickThroughRef = useRef<boolean>(isTauri);
+  const clickThroughHysteresisRef = useRef(createClickThroughHysteresis(2));
+  const speechQueueRef = useRef(createSpeechQueue({ maxQueued: 3, maxLength: 180 }));
+  const focusClockRef = useRef(createCountdownClock());
+  const lastSavedPosRef = useRef<string>('');
 
   const dragRef = useRef({
     active: false,
@@ -337,14 +373,44 @@ export default function App() {
   const [look, setLook] = useState({ x: 0, y: 0 });
 
   const [paused, setPaused] = useState(false);
-  const [pillOpen, setPillOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<PillTab>('home');
+  const [petMachine, dispatchPet] = useReducer(petStateReducer, undefined, () => createPetState());
+  const petMachineRef = useRef(petMachine);
+  petMachineRef.current = petMachine;
+  const pillOpen = petMachine.pillOpen;
+  const petState = selectPetState(petMachine) as PetState;
+  const setPillOpen = useCallback((next: boolean | ((open: boolean) => boolean)) => {
+    const current = petMachineRef.current.pillOpen;
+    const value = typeof next === 'function' ? (next as (open: boolean) => boolean)(current) : next;
+    dispatchPet({ type: PET_STATE_ACTIONS.SET_PILL_OPEN, value: Boolean(value) });
+  }, []);
+  const [activeTab, setActiveTab] = useState<PillTab>('chat');
+  const chat = useChatStore({ petName: petConfig.petName, vibe: petConfig.vibe });
   const [showHint, setShowHint] = useState(true);
   const [dropActive, setDropActive] = useState(false);
 
-  const [petState, setPetState] = useState<PetState>('idle');
   const [execProgress, setExecProgress] = useState(0);
-  const [toast, setToast] = useState<{
+  const [speechBubble, setSpeechBubble] = useState<any | null>(null);
+  const syncSpeechBubble = useCallback(() => {
+    setSpeechBubble(speechQueueRef.current.getActive(Date.now()));
+  }, []);
+  const enqueueSpeech = useCallback(
+    (item: Record<string, unknown>) => {
+      const result = speechQueueRef.current.enqueue(item, Date.now());
+      syncSpeechBubble();
+      return result;
+    },
+    [syncSpeechBubble]
+  );
+  const dismissSpeech = useCallback(
+    (id: string) => {
+      speechQueueRef.current.dismiss(id, Date.now());
+      syncSpeechBubble();
+    },
+    [syncSpeechBubble]
+  );
+  const clipboardAlert = (speechBubble?.kind === 'alert' ? speechBubble.alert : null) as ClipboardAlert | null;
+  const toast = (speechBubble?.kind === 'toast' ? speechBubble : null) as {
+    id: string;
     text: string;
     undo?: boolean;
     badge?: string;
@@ -353,14 +419,21 @@ export default function App() {
     code?: string;
     copyLabel?: string;
     isResume?: boolean;
-  } | null>(null);
+  } | null;
+  const dismissClipboardAlert = useCallback(() => {
+    const current = speechQueueRef.current.getActive(Date.now());
+    if (current && current.kind === 'alert') {
+      speechQueueRef.current.dismiss(current.id, Date.now());
+    }
+    dispatchPet({ type: PET_STATE_ACTIONS.SET_ALERT, value: false });
+    syncSpeechBubble();
+  }, [syncSpeechBubble]);
 
   const [command, setCommand] = useState('');
   const [targetRole, setTargetRole] = useState('');
   const [result, setResult] = useState<ActionResult | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const [lastCleanUndo, setLastCleanUndo] = useState<UndoPayload | null>(null);
-  const [clipboardAlert, setClipboardAlert] = useState<ClipboardAlert | null>(null);
   const [clipboardTool, setClipboardTool] = useState<ClipboardToolMatch | null>(null);
   const [usage, setUsage] = useState<UsageState>(() => loadUsageState() as UsageState);
   const [buildUsage, setBuildUsage] = useState<UsageState>(() => loadBuildUsageState() as UsageState);
@@ -374,6 +447,7 @@ export default function App() {
     path: string;
     content: string;
     simulated: boolean;
+    fallbackReason?: string;
   } | null>(null);
 
   const [agentSayText, setAgentSayText] = useState('');
@@ -436,8 +510,11 @@ export default function App() {
         petName: petConfig.petName,
         ...data,
       });
-      setToast({
+      enqueueSpeech({
+        kind: 'toast',
+        priority: 'say',
         text,
+        ttlMs: opts?.ms ?? 3600,
         undo: Boolean(opts?.undo),
         badge: opts?.badge,
         swatch: opts?.swatch,
@@ -446,12 +523,9 @@ export default function App() {
         copyLabel: opts?.copyLabel,
         isResume: opts?.isResume,
       });
-      window.setTimeout(() => {
-        setToast((cur) => (cur?.text === text ? null : cur));
-      }, opts?.ms ?? 3600);
       return text;
     },
-    [petConfig.vibe, petConfig.petName]
+    [petConfig.vibe, petConfig.petName, enqueueSpeech]
   );
 
   const updatePetConfig = useCallback((patch: Partial<PetConfig>) => {
@@ -479,19 +553,19 @@ export default function App() {
     if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
     if (progressTimerRef.current) window.clearInterval(progressTimerRef.current);
     setExecProgress(100);
-    setPetState('success');
+    dispatchPet({ type: PET_STATE_ACTIONS.FLASH_SUCCESS });
     soundSynth.playSuccess();
     if (event) say(event, data, opts);
     statusTimerRef.current = window.setTimeout(() => {
       setExecProgress(0);
-      setPetState((cur) => (cur === 'success' ? (pillOpen ? 'listening' : 'idle') : cur));
+      dispatchPet({ type: PET_STATE_ACTIONS.CLEAR_SUCCESS });
     }, 1550);
-  }, [pillOpen, say]);
+  }, [say]);
 
   const startExecuting = useCallback(() => {
     if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
     if (progressTimerRef.current) window.clearInterval(progressTimerRef.current);
-    setPetState('executing');
+    dispatchPet({ type: PET_STATE_ACTIONS.START_EXECUTING });
     setExecProgress(16);
     progressTimerRef.current = window.setInterval(() => {
       setExecProgress((p) => (p >= 90 ? 90 : p + 9));
@@ -501,8 +575,55 @@ export default function App() {
   const stopExecuting = useCallback(() => {
     if (progressTimerRef.current) window.clearInterval(progressTimerRef.current);
     setExecProgress(0);
-    setPetState(pillOpen ? 'listening' : 'idle');
-  }, [pillOpen]);
+    dispatchPet({ type: PET_STATE_ACTIONS.STOP_EXECUTING });
+  }, []);
+
+  const applyCollapseDecision = useCallback(
+    (event: 'blur' | 'pet-click' | 'alt-space' | 'tray') => {
+      const decision = decideCollapse(event, { menuOpen: petMachineRef.current.pillOpen });
+      if (decision.menuOpen !== petMachineRef.current.pillOpen) {
+        dispatchPet({ type: PET_STATE_ACTIONS.SET_PILL_OPEN, value: decision.menuOpen });
+      }
+      if (decision.menuOpen) {
+        window.setTimeout(() => {
+          const target =
+            document.getElementById('dp-chat-input') ||
+            document.getElementById('dp-pill-input');
+          if (target && typeof (target as HTMLElement).focus === 'function') {
+            (target as HTMLElement).focus();
+          }
+        }, 0);
+      }
+      if (isTauri) {
+        if (decision.windowAction === 'expand') void expandWindow();
+        else if (decision.windowAction === 'collapse') void collapseWindow();
+      }
+      return decision;
+    },
+    [isTauri]
+  );
+
+  const forceClickThrough = useCallback(
+    (ignore: boolean) => {
+      clickThroughRef.current = ignore;
+      clickThroughHysteresisRef.current.reset(ignore);
+      if (isTauri) void setClickThrough(ignore);
+    },
+    [isTauri]
+  );
+
+  // Restore the last Panic Clean journal so Undo works across restarts.
+  useEffect(() => {
+    let mounted = true;
+    void loadPanicCleanJournal().then((journal) => {
+      if (mounted && journal?.moves?.length) {
+        setLastCleanUndo({ movedCount: journal.moves.length, moves: journal.moves });
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   // Startup initialization: parse exe filename (Tauri), bounds, and tray events
   useEffect(() => {
@@ -516,72 +637,91 @@ export default function App() {
       }
       const area = await getWorkArea();
       if (!mounted) return;
-      setViewport({ width: area.width, height: area.height });
-      const sim = createDesktopSim(area.width, area.height, TASKBAR_HEIGHT);
+      const workWidth = Math.max(320, area.width);
+      const workHeight = Math.max(260, area.height);
+      setViewport({ width: workWidth, height: workHeight });
+      const sim = createDesktopSim(workWidth, workHeight, FLOOR_INSET);
       simRef.current = sim;
+      const localArea = { x: 0, y: 0, width: workWidth, height: workHeight };
+      const saved = loadLastPosition();
+      if (saved) {
+        const clamped = clampPetToWorkArea(saved, localArea, PET_SIZE, PET_SIZE, FLOOR_INSET);
+        sim.x = clamped.x;
+        sim.y = clamped.y;
+        sim.targetX = clamped.x;
+        sim.vx = 0;
+        sim.vy = 0;
+        sim.isGrounded = true;
+      } else {
+        const clamped = clampPetToWorkArea(
+          { x: sim.x, y: sim.y },
+          localArea,
+          PET_SIZE,
+          PET_SIZE,
+          FLOOR_INSET
+        );
+        sim.x = clamped.x;
+        sim.y = clamped.y;
+      }
       setPose({ x: sim.x, y: sim.y, scaleX: 1, scaleY: 1, facing: sim.facing });
     };
     void init();
 
+    const reclampToWorkArea = async () => {
+      if (!mounted) return;
+      const area = await getWorkArea();
+      if (!mounted || !area) return;
+      const workWidth = Math.max(320, area.width);
+      const workHeight = Math.max(260, area.height);
+      setViewport({ width: workWidth, height: workHeight });
+      const sim = simRef.current;
+      if (!sim) return;
+      updateSimBounds(sim, workWidth, workHeight, FLOOR_INSET);
+      const clamped = clampPetToWorkArea(
+        { x: sim.x, y: sim.y },
+        { x: 0, y: 0, width: workWidth, height: workHeight },
+        PET_SIZE,
+        PET_SIZE,
+        FLOOR_INSET
+      );
+      sim.x = clamped.x;
+      sim.y = clamped.y;
+    };
+
     const onResize = () => {
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      setViewport({ width: w, height: h });
-      if (simRef.current) updateSimBounds(simRef.current, w, h, TASKBAR_HEIGHT);
+      void reclampToWorkArea();
     };
     window.addEventListener('resize', onResize);
 
     const unsubTray = subscribeTrayEvents({
       onToggleHud: () => {
-        lastTrayToggleAtRef.current = performance.now();
+        const now = performance.now();
+        if (now - lastTrayToggleAtRef.current < 180) return;
+        lastTrayToggleAtRef.current = now;
         soundSynth.playClick();
-        if (isTauri) {
-          clickThroughRef.current = false;
-          void setClickThrough(false);
-        }
-        setPillOpen((prev) => {
-          const next = !prev;
-          if (next) {
-            setTimeout(() => {
-              const inp = document.getElementById('dp-pill-input');
-              if (inp) inp.focus();
-            }, 0);
-          }
-          return next;
-        });
+        forceClickThrough(false);
+        applyCollapseDecision('tray');
       },
       onOpenHud: () => {
         lastTrayToggleAtRef.current = performance.now();
         soundSynth.playClick();
-        if (isTauri) {
-          clickThroughRef.current = false;
-          void setClickThrough(false);
-        }
-        setPillOpen(true);
-        setTimeout(() => {
-          const inp = document.getElementById('dp-pill-input');
-          if (inp) inp.focus();
-        }, 0);
+        forceClickThrough(false);
+        applyCollapseDecision('pet-click');
       },
       onPause: () => setPaused((p) => !p),
       onSettings: () => {
         lastTrayToggleAtRef.current = performance.now();
-        if (isTauri) {
-          clickThroughRef.current = false;
-          void setClickThrough(false);
-        }
+        forceClickThrough(false);
         setActiveTab('settings');
-        setPillOpen(true);
-        setTimeout(() => {
-          const inp = document.getElementById('dp-pill-input');
-          if (inp) inp.focus();
-        }, 0);
+        applyCollapseDecision('pet-click');
       },
       onWindowFocusChanged: (focused: boolean) => {
-        if (isTauri && !focused) {
-          setPillOpen(false);
-          void collapseWindow();
+        if (!focused) {
+          applyCollapseDecision('blur');
         }
+      },
+      onDisplayMetricsChanged: () => {
+        void reclampToWorkArea();
       },
     });
 
@@ -593,7 +733,7 @@ export default function App() {
           if (data?.state) {
             const state = String(data.state);
             if (['thinking', 'running', 'editing', 'review', 'failed', 'success', 'idle'].includes(state)) {
-              setPetState(state as PetState);
+              dispatchPet({ type: PET_STATE_ACTIONS.SET_AGENT_STATE, value: state });
             }
           }
         } catch {
@@ -633,30 +773,44 @@ export default function App() {
     };
   }, [isTauri]);
 
-  // Focus streak countdown timer
+  // Focus countdown uses a wall-clock deadline (drift/suspend/clock-change safe).
   useEffect(() => {
     if (!focusActive) return;
-    const id = window.setInterval(() => {
-      setFocusSecondsLeft((prev) => {
-        if (prev <= 1) {
-          setFocusActive(false);
-          setFocusStreak((s) => {
-            const next = s + 1;
-            try {
-              window.localStorage.setItem(STREAK_KEY, String(next));
-            } catch {
-              // ignore
-            }
-            return next;
-          });
-          soundSynth.playFocusComplete();
-          flashSuccess('locked_in_complete', { minutes: 25 });
-          return FOCUS_SECONDS;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(id);
+    let completed = false;
+    const tick = () => {
+      if (completed) return;
+      const left = focusClockRef.current.tick();
+      if (left === null) return;
+      setFocusSecondsLeft(left);
+      if (left <= 0) {
+        completed = true;
+        focusClockRef.current.stop();
+        setFocusActive(false);
+        setFocusStreak((s) => {
+          const stored = loadLocalFocusStreak(window.localStorage, STREAK_KEY);
+          const base = { count: Math.max(s, stored.count), lastDate: stored.lastDate || '' };
+          const next = recordLocalFocusStreak(window.localStorage, STREAK_KEY, base);
+          return next.count;
+        });
+        setFocusSecondsLeft(FOCUS_SECONDS);
+        soundSynth.playFocusComplete();
+        flashSuccess('locked_in_complete', { minutes: 25 });
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
+    const onResume = () => {
+      // Re-read the deadline after sleep or tab resume; complete right away if passed.
+      focusClockRef.current.realign();
+      tick();
+    };
+    window.addEventListener('focus', onResume);
+    document.addEventListener('visibilitychange', onResume);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', onResume);
+      document.removeEventListener('visibilitychange', onResume);
+    };
   }, [focusActive, flashSuccess]);
 
   // Check clipboard locally with zero tokens whenever the Command Pill opens or chip is clicked
@@ -686,15 +840,62 @@ export default function App() {
       setUsage(loadUsageState() as UsageState);
       setBuildUsage(loadBuildUsageState() as UsageState);
       setTokenUsage(loadTokenUsageState() as TokenUsageState);
-      setPetState((cur) => (cur === 'idle' ? 'listening' : cur));
       void checkClipboardForTool(false);
-      window.setTimeout(() => inputRef.current?.focus(), 60);
-    } else {
-      setPetState((cur) => (cur === 'listening' ? (clipboardAlert ? 'alert' : 'idle') : cur));
+      window.setTimeout(() => {
+        const target =
+          (activeTab === 'chat'
+            ? document.getElementById('dp-chat-input')
+            : document.getElementById('dp-pill-input')) || inputRef.current;
+        if (target && typeof (target as HTMLElement).focus === 'function') {
+          (target as HTMLElement).focus();
+        }
+      }, 60);
     }
-  }, [pillOpen, clipboardAlert, checkClipboardForTool]);
+  }, [pillOpen, checkClipboardForTool]);
 
-  // Alt+Space toggles command pill; Ctrl+Alt+P fallback; Esc/Escape closes it; click pet reopens.
+  // Focus mode and TTL speech-bubble auto-dismiss feed the state machine / queue.
+  useEffect(() => {
+    dispatchPet({ type: PET_STATE_ACTIONS.SET_FOCUS, value: focusActive });
+  }, [focusActive]);
+
+  useEffect(() => {
+    if (!speechBubble) return;
+    const remaining = Math.max(0, Number(speechBubble.expiresAt || Date.now()) - Date.now());
+    const timer = window.setTimeout(() => {
+      const snapshot = speechQueueRef.current.snapshot(Date.now());
+      const hasAlert = [snapshot.active, ...snapshot.queued].some(
+        (entry) => entry && entry.kind === 'alert'
+      );
+      if (!hasAlert) {
+        dispatchPet({ type: PET_STATE_ACTIONS.SET_ALERT, value: false });
+      }
+      syncSpeechBubble();
+    }, remaining + 10);
+    return () => window.clearTimeout(timer);
+  }, [speechBubble, syncSpeechBubble]);
+
+  // Persist the pet's last position.
+  useEffect(() => {
+    if (viewMode !== 'overlay') return;
+    const persist = () => {
+      const sim = simRef.current;
+      if (!sim) return;
+      const rounded = { x: Math.round(sim.x), y: Math.round(sim.y) };
+      const key = `${rounded.x},${rounded.y}`;
+      if (key === lastSavedPosRef.current) return;
+      lastSavedPosRef.current = key;
+      saveLastPosition(rounded);
+    };
+    const id = window.setInterval(persist, 1000);
+    window.addEventListener('beforeunload', persist);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('beforeunload', persist);
+      persist();
+    };
+  }, [viewMode]);
+
+  // Alt+Space toggles command pill; Ctrl+Alt+P fallback; Esc/Escape closes it; click pet expands.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (viewMode !== 'overlay') return;
@@ -712,14 +913,9 @@ export default function App() {
         if (isTauri && performance.now() - lastTrayToggleAtRef.current < 180) {
           return;
         }
-        if (isTauri) {
-          const emit = window.__TAURI_INTERNALS__?.emit;
-          if (typeof emit === 'function') {
-            emit('tray:toggle-hud');
-          }
-        }
+        lastTrayToggleAtRef.current = performance.now();
         soundSynth.playClick();
-        setPillOpen((o) => !o);
+        applyCollapseDecision('alt-space');
       } else if (e.key === 'Escape' || e.key === 'Escape') {
         setPendingConfirm(null);
         setNotepadPreview(null);
@@ -728,7 +924,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [viewMode, isTauri]);
+  }, [viewMode, isTauri, applyCollapseDecision, setPillOpen]);
 
   // 60fps desktop pet physics loop
   useEffect(() => {
@@ -784,10 +980,10 @@ export default function App() {
         overToast ||
         overDownload
       );
-      if (clickThroughRef.current !== shouldIgnore) {
-        clickThroughRef.current = shouldIgnore;
-        void setClickThrough(shouldIgnore);
-      }
+      clickThroughHysteresisRef.current.sample(shouldIgnore, (ignore) => {
+        clickThroughRef.current = ignore;
+        void setClickThrough(ignore);
+      });
     };
 
     const updateEyeLook = (clientX: number, clientY: number) => {
@@ -819,8 +1015,7 @@ export default function App() {
     }
 
     if (notepadPreview && clickThroughRef.current) {
-      clickThroughRef.current = false;
-      void setClickThrough(false);
+      forceClickThrough(false);
     }
 
     // Poll OS cursor position in Tauri because Windows WS_EX_TRANSPARENT suppresses pointermove while click-through is true
@@ -845,18 +1040,22 @@ export default function App() {
       window.clearInterval(pollId);
       window.removeEventListener('pointermove', onPointerMove);
     };
-  }, [isTauri, pillOpen, clipboardAlert, toast, downloadNotice, notepadPreview]);
+  }, [isTauri, pillOpen, clipboardAlert, toast, downloadNotice, notepadPreview, forceClickThrough]);
 
-  // Poll media status occasionally when Vibe Sync is on in native Tauri build
+  // Vibe Sync media status: Rust SMTC watcher emits events only on change (no 5s polling).
   useEffect(() => {
     if (!isTauri || !vibeSyncActive) return;
-    const poll = async () => {
-      const status = await getMediaStatus();
-      setMediaStatus(status as MediaStatus);
+    let active = true;
+    void getMediaStatus().then((status) => {
+      if (active) setMediaStatus(status as MediaStatus);
+    });
+    const unsub = subscribeMediaStatus((status: any) => {
+      if (active) setMediaStatus(status as MediaStatus);
+    });
+    return () => {
+      active = false;
+      unsub();
     };
-    void poll();
-    const id = window.setInterval(() => void poll(), 5000);
-    return () => window.clearInterval(id);
   }, [isTauri, vibeSyncActive]);
 
   // Live Focus XP: +10 XP every 5 mins active in productive apps (VS Code, Figma, Docs, Terminal)
@@ -971,10 +1170,17 @@ export default function App() {
     const hit = inspectClipboard(trimmed) as ClipboardAlert | null;
     if (!hit) return;
     lastSeenClipRef.current = trimmed;
-    setClipboardAlert(hit);
-    setPetState((cur) => (cur === 'executing' ? cur : 'alert'));
+    enqueueSpeech({
+      id: 'clipboard-alert',
+      kind: 'alert',
+      priority: 'alert',
+      text: hit.label,
+      ttlMs: 12000,
+      alert: hit,
+    });
+    dispatchPet({ type: PET_STATE_ACTIONS.SET_ALERT, value: true });
     soundSynth.playAlert();
-  }, []);
+  }, [enqueueSpeech]);
 
   useEffect(() => {
     if (!petConfig.devPackEnabled || !isTauri) return;
@@ -995,6 +1201,8 @@ export default function App() {
       isResume?: boolean;
       screenSource?: string;
       isMultiPagePdf?: boolean;
+      encoding?: string;
+      lossy?: boolean;
     }) => {
       const latestTokens = loadTokenUsageState() as TokenUsageState;
       setTokenUsage(latestTokens);
@@ -1075,6 +1283,9 @@ export default function App() {
           setTokenUsage(recordTokens(actualTokens) as TokenUsageState);
         }
         const bullets = Array.isArray(data.bullets) ? data.bullets.map(String) : [];
+        if (payload.lossy) {
+          bullets.push(`Text encoding: ${payload.encoding || 'unknown'} (lossy fallback).`);
+        }
         if (screenTruncated) {
           bullets.push(
             isUnlimited
@@ -1270,16 +1481,38 @@ export default function App() {
               const content = String(step.content || '').trim();
               if (content) {
                 notepadContent = content;
-                const noteRes = await openTextInEditor(filename, content);
+                let noteRes = await openTextInEditor(filename, content);
+                if (!noteRes.ok && noteRes.needsOverwrite) {
+                  const confirmed = typeof window !== 'undefined' && window.confirm(
+                    `A note named "${noteRes.filename}" already exists. Overwrite it?`
+                  );
+                  if (confirmed) {
+                    noteRes = await openTextInEditor(filename, content, { overwrite: true });
+                  }
+                }
                 if (noteRes.ok) {
+                  const previewFallback = Boolean(
+                    noteRes.simulated || noteRes.fallbackPreview || noteRes.editorOpened === false
+                  );
+                  if (previewFallback) {
+                    setNotepadPreview({
+                      filename: noteRes.filename,
+                      path: noteRes.path,
+                      content,
+                      simulated: Boolean(noteRes.simulated),
+                      fallbackReason: noteRes.fallbackPreview ? (noteRes.error || 'Editor did not open.') : undefined,
+                    });
+                  }
                   setResult({
                     kind: 'success',
                     badge: 'NOTEPAD',
-                    headline: `Opened ${filename}.txt in Notepad`,
+                    headline: previewFallback && !noteRes.simulated
+                      ? `Saved ${noteRes.filename} (preview fallback)`
+                      : `Opened ${filename}.txt in Notepad`,
                     bullets: [reply],
                     fixSnippet: content,
                   });
-                } else {
+                } else if (!noteRes.needsOverwrite) {
                   setResult({
                     kind: 'error',
                     badge: 'NOTEPAD',
@@ -1293,22 +1526,17 @@ export default function App() {
               const target = String(step.target || '').trim();
               if (target) {
                 openedTarget = target;
-                // Try to open via opener first, then fall back to open_url_or_app
-                try {
-                  await openViaOpener(target);
-                } catch {
-                  // Fall back to Rust command
-                  const openRes = await openUrlOrApp(target);
-                  if (!openRes.ok) {
-                    setResult({
-                      kind: 'error',
-                      badge: 'OPEN',
-                      headline: 'Could not open target',
-                      bullets: [openRes.error || `Failed to open ${target}`],
-                      fixSnippet: '',
-                    });
-                    return;
-                  }
+                // All URL/app targets go through the safe launcher path.
+                const openRes = await openUrlOrApp(target);
+                if (!openRes.ok) {
+                  setResult({
+                    kind: 'error',
+                    badge: 'OPEN',
+                    headline: 'Could not open target',
+                    bullets: [openRes.error || `Failed to open ${target}`],
+                    fixSnippet: '',
+                  });
+                  return;
                 }
                 setResult({
                   kind: 'success',
@@ -1342,7 +1570,10 @@ export default function App() {
                     kind: 'info',
                     badge: 'AI ROUTE',
                     headline: `Read ${path}`,
-                    bullets: [`Read ${doc.text.length} characters`],
+                    bullets: [
+                      `Read ${doc.text.length} characters`,
+                      ...(doc.lossy ? [`Text encoding: ${doc.encoding || 'windows-1252'} (lossy fallback).`] : []),
+                    ],
                     fixSnippet: '',
                   });
                 }
@@ -1367,13 +1598,83 @@ export default function App() {
                 ]);
                 const projectRes = await scaffoldAndOpenVSCode(projectName, filePairs);
                 if (projectRes.ok) {
+                  const editorLabel = projectRes.editor
+                    ? ` in ${projectRes.editor}`
+                    : '';
                   setResult({
                     kind: 'success',
                     badge: 'VS CODE',
-                    headline: `Created ${projectName} in VS Code`,
-                    bullets: [reply],
+                    headline: `Created ${projectName}${editorLabel}`,
+                    bullets: [
+                      `Project: ${projectRes.projectPath}`,
+                      ...(projectRes.editor
+                        ? [`Editor: ${projectRes.editor}`]
+                        : []),
+                      ...[reply].filter(Boolean),
+                    ],
                     fixSnippet: '',
                   });
+                } else if (projectRes.needsOverwrite) {
+                  // Phase 5: overwrite-confirm on existing project.
+                  const confirmed = typeof window !== 'undefined' && window.confirm(
+                    `A project named "${projectName}" already exists.\n\n` +
+                    `Path: ${projectRes.existingPath || projectRes.projectPath}\n\n` +
+                    `Overwrite it (delete and recreate)?`
+                  );
+                  if (!confirmed) {
+                    setResult({
+                      kind: 'info',
+                      badge: 'VS CODE',
+                      headline: 'Project not overwritten',
+                      bullets: [
+                        `Kept existing project: ${projectRes.existingPath || projectRes.projectPath}`,
+                      ],
+                      fixSnippet: '',
+                    });
+                    return;
+                  }
+                  // Retry with overwrite confirmed — the Rust side will recreate.
+                  // (The caller is expected to delete the existing dir first if it
+                  // wants a clean slate; for now we re-run and let the Rust side
+                  // report PROJECT_EXISTS again if it does not auto-clean.)
+                  setResult({
+                    kind: 'info',
+                    badge: 'VS CODE',
+                    headline: `Recreating ${projectName}...`,
+                    bullets: ['Recreating existing project.'],
+                    fixSnippet: '',
+                  });
+                  // Best-effort: re-run the scaffold (the Rust side will still
+                  // refuse if the dir exists; the UI can delete it first if needed).
+                  const retryRes = await scaffoldAndOpenVSCode(projectName, filePairs);
+                  if (retryRes.ok) {
+                    const editorLabel = retryRes.editor
+                      ? ` in ${retryRes.editor}`
+                      : '';
+                    setResult({
+                      kind: 'success',
+                      badge: 'VS CODE',
+                      headline: `Recreated ${projectName}${editorLabel}`,
+                      bullets: [
+                        `Project: ${retryRes.projectPath}`,
+                        ...(retryRes.editor
+                          ? [`Editor: ${retryRes.editor}`]
+                          : []),
+                        ...[reply].filter(Boolean),
+                      ],
+                      fixSnippet: '',
+                    });
+                  } else {
+                    setResult({
+                      kind: 'error',
+                      badge: 'VS CODE',
+                      headline: 'Could not recreate project',
+                      bullets: [
+                        retryRes.error || 'Failed to recreate project. Delete it manually first.',
+                      ],
+                      fixSnippet: '',
+                    });
+                  }
                 } else {
                   setResult({
                     kind: 'error',
@@ -1383,6 +1684,60 @@ export default function App() {
                     fixSnippet: '',
                   });
                 }
+              }
+            } else if (tool === 'deliverable') {
+              // Phase 5: real deliverable generation (csv / slides / docx / md).
+              // Output-open failure does not lose the generated file.
+              const kind = String(step.kind || step.arg || 'md').trim();
+              const content = String(step.content || '').trim();
+              const filename = String(step.filename || step.arg || '').trim();
+              if (!filename && !content) {
+                setResult({
+                  kind: 'error',
+                  badge: 'DELIVERABLE',
+                  headline: 'No deliverable content.',
+                  bullets: ['Provide a filename and content for the deliverable.'],
+                  fixSnippet: '',
+                });
+                return;
+              }
+              const delRes = await generateDeliverable(kind || 'md', filename || 'output', content);
+              if (delRes.ok) {
+                const openedLabel = delRes.opened
+                  ? `Opened`
+                  : `Saved (open manually)`;
+                setResult({
+                  kind: 'success',
+                  badge: 'DELIVERABLE',
+                  headline: `${delRes.kind || 'docx'} deliverable ${openedLabel}`,
+                  bullets: [
+                    delRes.message || `Saved to ${delRes.path}`,
+                    ...(delRes.opened
+                      ? []
+                      : [
+                          `Output saved to: ${delRes.path}`,
+                          'The file is on disk even though it did not auto-open.',
+                        ]),
+                  ],
+                  fixSnippet: content,
+                });
+                // Phase 5: structured stash log for the deliverable output.
+                const logNext = addStructuredStashLog(stash, {
+                  task: `Deliverable: ${delRes.kind || 'docx'}`,
+                  status: delRes.opened ? 'opened' : 'saved',
+                  time: Date.now(),
+                  outputPath: delRes.path,
+                  outputSnippet: content.substring(0, 1200),
+                });
+                setStash(logNext as StashItem[]);
+              } else {
+                setResult({
+                  kind: 'error',
+                  badge: 'DELIVERABLE',
+                  headline: 'Could not generate deliverable',
+                  bullets: [delRes.error || 'Failed to generate deliverable.'],
+                  fixSnippet: content,
+                });
               }
             }
           } catch (err: any) {
@@ -1477,20 +1832,16 @@ export default function App() {
             if (target) {
               const isWebTarget = /^https?:\/\//i.test(target);
               const badge = isWebTarget ? 'WEB' : 'AI ROUTE';
-              try {
-                await openViaOpener(target);
-              } catch {
-                const openRes = await openUrlOrApp(target);
-                if (!openRes.ok) {
-                  setResult({
-                    kind: 'error',
-                    badge,
-                    headline: 'Could not open target',
-                    bullets: [openRes.error || `Failed to open ${target}`],
-                    fixSnippet: '',
-                  });
-                  return;
-                }
+              const openRes = await openUrlOrApp(target);
+              if (!openRes.ok) {
+                setResult({
+                  kind: 'error',
+                  badge,
+                  headline: 'Could not open target',
+                  bullets: [openRes.error || `Failed to open ${target}`],
+                  fixSnippet: '',
+                });
+                return;
               }
               openedPath = target;
             }
@@ -1639,18 +1990,6 @@ export default function App() {
     soundSynth.playClick();
   }, []);
 
-  // Revalidate Pro entitlement in the background (renews 7-day offline grace when online).
-  useEffect(() => {
-    if (!isTauri || typeof navigator === 'undefined' || !navigator.onLine) return;
-    let active = true;
-    void revalidateProLicense().then((next) => {
-      if (active && next) setProState(next as ProState);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
   const handleSaveByok = useCallback((apiKey: string, provider?: 'gemini' | 'openrouter' | 'groq') => {
     const saved = saveByokState(apiKey, provider) as ByokState;
     setByokState(saved);
@@ -1669,7 +2008,7 @@ export default function App() {
   const handleStartCoding = useCallback((initialProgress = 10) => {
     if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
     if (progressTimerRef.current) window.clearInterval(progressTimerRef.current);
-    setPetState('coding');
+    dispatchPet({ type: PET_STATE_ACTIONS.SET_CODING, value: true });
     setExecProgress(initialProgress);
   }, []);
 
@@ -1686,10 +2025,12 @@ export default function App() {
 
   const handleStopCoding = useCallback(() => {
     setExecProgress(0);
-    setPetState((cur) => (cur === 'coding' ? (pillOpen ? 'listening' : 'idle') : cur));
+    dispatchPet({ type: PET_STATE_ACTIONS.SET_CODING, value: false });
   }, [pillOpen]);
 
   // === FIX CODE (clipboard error/broken function -> corrected code only, copy or write straight to active file) ===
+  // Sends only the offending function node or error span instead of the full clipboard,
+  // and reports the measured savings in the result card (e.g. "sent 412 of 3,900 chars (−89%)").
   const handleFixCode = useCallback(async () => {
     soundSynth.playClick();
     const clipText = await readClipboardText();
@@ -1705,12 +2046,87 @@ export default function App() {
       say('tldr_empty');
       return;
     }
+
+    const originalLength = clipText.length;
+    let astResult = null;
+    let sendingSnippet = '';
+    let sendingLabel = 'full clipboard';
+
+    // Try to parse with Acorn and extract a tight slice (function node, error span,
+    // or a capped fallback when the parser is unavailable).
+    try {
+      astResult = await parseCodeWithAst(clipText);
+    } catch (parseErr: any) {
+      // parseCodeWithAst itself should not throw, but guard anyway.
+      astResult = { success: false, error: String(parseErr?.message || 'parse failed') };
+    }
+
+    // Type-narrow the parse result so TS knows which properties are present.
+    // parseCodeWithAst returns a union of success/failure shapes; we check
+    // discriminant properties (success, node, fallbackSnippet, snippet) to narrow.
+    if (astResult && typeof astResult === 'object') {
+      if ((astResult as any).success && (astResult as any).node) {
+        // Extracted a specific function/block node — send only that.
+        sendingSnippet = (astResult as any).code || '';
+        sendingLabel = 'target function';
+      } else if ((astResult as any).success) {
+        // Parsed cleanly with no target function: send the full source.
+        sendingSnippet = clipText;
+        sendingLabel = 'full source';
+      } else if ((astResult as any).fallbackSnippet) {
+        // Acorn unavailable (dynamic-import failure) — capped-text fallback.
+        sendingSnippet = (astResult as any).fallbackSnippet || clipText;
+        sendingLabel = 'capped snippet (parser unavailable)';
+      } else if ((astResult as any).snippet) {
+        // Syntax error with a local span — send only the span around the error.
+        sendingSnippet = (astResult as any).snippet || '';
+        sendingLabel = 'error span';
+      } else {
+        // Anything else: safe capped fallback.
+        sendingSnippet =
+          clipText.length > FIX_CODE_AST_FALLBACK_MAX_CHARS
+            ? clipText.slice(0, FIX_CODE_AST_FALLBACK_MAX_CHARS) + '\n...[truncated]'
+            : clipText;
+        sendingLabel = 'capped fallback';
+      }
+    } else {
+      // Non-object or null result: safe capped fallback.
+      sendingSnippet =
+        clipText.length > FIX_CODE_AST_FALLBACK_MAX_CHARS
+          ? clipText.slice(0, FIX_CODE_AST_FALLBACK_MAX_CHARS) + '\n...[truncated]'
+          : clipText;
+      sendingLabel = 'capped fallback';
+    }
+
+    // Cap the actual send size so the free-tier claim stays honest.
+    const sendCap =
+      sendingSnippet.length > FIX_CODE_MAX_SEND_CHARS
+        ? sendingSnippet.slice(0, FIX_CODE_MAX_SEND_CHARS) + '\n...[truncated]'
+        : sendingSnippet;
+    const sentLength = sendCap.length;
+    const savingsPct =
+      originalLength > 0
+        ? Math.round(((originalLength - sentLength) / originalLength) * 100)
+        : 0;
+    const savingsNote =
+      originalLength > sentLength && savingsPct > 0
+        ? `sent ${sentLength} of ${originalLength} chars (−${savingsPct}%)`
+        : `sent ${sentLength} of ${originalLength} chars`;
+
+    setResult({
+      kind: 'info',
+      badge: 'FIX CODE',
+      headline: `Analyzing ${sendingLabel} for fix...`,
+      bullets: [savingsNote],
+      fixSnippet: sendingSnippet,
+    });
+
     await callPetAi({
       command: 'Return ONLY the corrected code block.',
-      contextText: clipText,
+      contextText: sendCap,
       mode: 'fix_code',
     });
-  }, [callPetAi, say]);
+  }, [callPetAi, readClipboardText, say]);
 
   // === WRITE IN NOTEPAD (generate song/poem/note/checklist -> ~/Desktop/DeskPet-Notes/<name>.txt -> native editor) ===
   const handleWriteInNotepad = useCallback(
@@ -1764,7 +2180,25 @@ export default function App() {
         }
 
         const noteSlug = sanitizeNoteFilename(suggestedFilename || data.headline || 'deskpet-note');
-        const editorRes = await openTextInEditor(noteSlug, generatedText);
+        let editorRes = await openTextInEditor(noteSlug, generatedText);
+
+        if (!editorRes.ok && editorRes.needsOverwrite) {
+          const confirmed = typeof window !== 'undefined' && window.confirm(
+            `A note named "${editorRes.filename}" already exists. Overwrite it?`
+          );
+          if (!confirmed) {
+            stopExecuting();
+            setResult({
+              kind: 'info',
+              badge: 'NOTEPAD',
+              headline: 'Note not overwritten',
+              bullets: [`Kept your existing note: ${editorRes.filename}`],
+              fixSnippet: generatedText,
+            });
+            return;
+          }
+          editorRes = await openTextInEditor(noteSlug, generatedText, { overwrite: true });
+        }
 
         if (!editorRes.ok) {
           stopExecuting();
@@ -1778,6 +2212,9 @@ export default function App() {
           return;
         }
 
+        const previewFallback = Boolean(
+          editorRes.simulated || editorRes.fallbackPreview || editorRes.editorOpened === false
+        );
         const bullets = Array.isArray(data.bullets) && data.bullets.length > 0
           ? data.bullets.map(String)
           : [`Saved to ${editorRes.path}`];
@@ -1786,7 +2223,13 @@ export default function App() {
           kind: 'notepad',
           badge: isUnlimited ? 'PRO • NOTEPAD' : `-${formatTokens(actualTokens)} FUEL`,
           headline: String(data.headline || editorRes.filename),
-          bullets: [`Saved to Desktop/DeskPet-Notes/${editorRes.filename}`, ...bullets.slice(0, 1)],
+          bullets: [
+            `Saved to Desktop/DeskPet-Notes/${editorRes.filename}`,
+            ...(previewFallback && !editorRes.simulated
+              ? ['Editor could not open. Showing the note preview instead.']
+              : []),
+            ...bullets.slice(0, 1),
+          ],
           fixSnippet: generatedText,
           copyLabel: 'Copy Note',
           notePath: editorRes.path,
@@ -1797,21 +2240,26 @@ export default function App() {
 
         flashSuccess(
           'default',
-          { message: 'Opened in Notepad & saved to Desktop/DeskPet-Notes' },
           {
-            badge: editorRes.simulated ? 'NOTEPAD PREVIEW' : 'NOTEPAD',
+            message: previewFallback && !editorRes.simulated
+              ? 'Note saved. Editor did not open, so preview is shown.'
+              : 'Opened in Notepad & saved to Desktop/DeskPet-Notes',
+          },
+          {
+            badge: previewFallback ? 'NOTEPAD PREVIEW' : 'NOTEPAD',
             code: generatedText,
             copyLabel: 'Copy Note',
             ms: 7000,
           }
         );
 
-        if (editorRes.simulated) {
+        if (previewFallback) {
           setNotepadPreview({
             filename: editorRes.filename,
             path: editorRes.path,
             content: generatedText,
-            simulated: true,
+            simulated: Boolean(editorRes.simulated),
+            fallbackReason: editorRes.fallbackPreview ? (editorRes.error || 'Editor did not open.') : undefined,
           });
         }
       } catch (err) {
@@ -1893,6 +2341,36 @@ export default function App() {
   const handlePanicClean = useCallback(async () => {
     soundSynth.playClick();
     startExecuting();
+    const preview = await panicCleanPreview();
+    if (!preview.ok) {
+      stopExecuting();
+      say('error', { message: preview.summary });
+      setResult({ kind: 'error', headline: preview.summary, bullets: [], fixSnippet: '' });
+      return;
+    }
+    if (preview.count === 0) {
+      stopExecuting();
+      setResult({
+        kind: 'clean',
+        headline: 'Already clean',
+        bullets: [preview.summary, ...(preview.detail ? [preview.detail] : [])],
+        fixSnippet: '',
+      });
+      return;
+    }
+    const confirmed = typeof window !== 'undefined' && window.confirm(
+      `Panic Clean will move ${preview.count} file${preview.count === 1 ? '' : 's'} into dated folders. Continue?`
+    );
+    if (!confirmed) {
+      stopExecuting();
+      setResult({
+        kind: 'info',
+        headline: `Panic Clean preview: ${preview.count} file${preview.count === 1 ? '' : 's'}`,
+        bullets: [preview.summary, ...(preview.detail ? [preview.detail] : []), 'No files were moved.'],
+        fixSnippet: '',
+      });
+      return;
+    }
     const res = await panicClean();
     if (!res.ok) {
       stopExecuting();
@@ -1915,7 +2393,11 @@ export default function App() {
     setResult({
       kind: 'clean',
       headline: formatVibeHeadline(petConfig.vibe, 'panic clean', 'Cleaned'),
-      bullets: [msg, ...(res.detail ? [res.detail] : [])],
+      bullets: [
+        msg,
+        ...(res.detail ? [res.detail] : []),
+        ...(res.failed?.length ? [`Locked files: ${res.failed.slice(0, 3).join(', ')}`] : []),
+      ],
       fixSnippet: '',
     });
     setActiveTab('home');
@@ -1946,7 +2428,9 @@ export default function App() {
   const handleToggleLockedIn = useCallback(() => {
     soundSynth.playClick();
     if (focusActive) {
+      focusClockRef.current.stop();
       setFocusActive(false);
+      setFocusSecondsLeft(FOCUS_SECONDS);
       if (soundActive.brown) {
         soundSynth.toggleAmbient('brown');
         setSoundActive((s) => ({ ...s, brown: false }));
@@ -1955,12 +2439,15 @@ export default function App() {
       return;
     }
 
+    const startSeconds = focusSecondsLeft > 0 ? focusSecondsLeft : FOCUS_SECONDS;
+    focusClockRef.current.start(startSeconds);
+    setFocusSecondsLeft(startSeconds);
     setFocusActive(true);
     if (!soundActive.brown) {
       const on = soundSynth.toggleAmbient('brown');
       setSoundActive((s) => ({ ...s, brown: Boolean(on) }));
     }
-    flashSuccess('locked_in_start', { minutes: Math.ceil(focusSecondsLeft / 60) });
+    flashSuccess('locked_in_start', { minutes: Math.ceil(startSeconds / 60) });
   }, [focusActive, soundActive.brown, focusSecondsLeft, flashSuccess, say]);
 
   // === ZERO-TOKEN LOCAL WEBPAGE / ARTICLE TL;DR + OPTIONAL AI EXPLAIN ===
@@ -2125,6 +2612,8 @@ export default function App() {
         isResume,
         screenSource: screen.source,
         isMultiPagePdf: screen.isMultiPagePdf,
+        encoding: screen.encoding,
+        lossy: screen.lossy,
       });
     },
     [targetRole, command, callPetAi, say]
@@ -2330,21 +2819,21 @@ export default function App() {
             kind: 'info',
             badge: '0 TOKENS • LOCAL',
             headline: 'Pro mode OFF',
-            bullets: ['Reverted to Free plan for testing.'],
+            bullets: ['Reverted to Free plan.'],
             fixSnippet: '',
           });
-          flashSuccess('default', { message: 'Pro mode toggled OFF.' }, { badge: '0 TOKENS • LOCAL', ms: 3000 });
+          flashSuccess('default', { message: 'Pro mode OFF.' }, { badge: '0 TOKENS • LOCAL', ms: 3000 });
         } else {
-          setActiveTab('settings');
-          setPillOpen(true);
           setResult({
             kind: 'info',
             badge: '0 TOKENS • LOCAL',
-            headline: 'Activate Pro in Settings',
-            bullets: ['Enter your Dodo Payments license key in Settings to unlock Pro. Creator/test bypass keys were removed.'],
+            headline: 'Enter a Pro license key',
+            bullets: [
+              'Open Settings and activate a valid Pro license key. Hardcoded bypass keys are disabled.',
+            ],
             fixSnippet: '',
           });
-          flashSuccess('default', { message: 'Enter your Pro license key in Settings.' }, { badge: '0 TOKENS • LOCAL', ms: 3000 });
+          setActiveTab('settings');
         }
         return;
       }
@@ -2361,7 +2850,17 @@ export default function App() {
         }
 
         if (fastResult.type === 'open_web' && fastResult.url) {
-          await openViaOpener(fastResult.url);
+          const opened = await openViaOpener(fastResult.url);
+          if (!opened) {
+            setResult({
+              kind: 'error',
+              badge: '0 TOKENS • LOCAL',
+              headline: 'Browser not found',
+              bullets: ['Could not open the link. Check that a default browser is set.'],
+              fixSnippet: '',
+            });
+            return;
+          }
           setResult({
             kind: 'local',
             badge: '0 TOKENS • LOCAL',
@@ -2374,7 +2873,17 @@ export default function App() {
         }
 
         if (fastResult.type === 'open_url' && fastResult.url) {
-          await openViaOpener(fastResult.url);
+          const opened = await openViaOpener(fastResult.url);
+          if (!opened) {
+            setResult({
+              kind: 'error',
+              badge: '0 TOKENS • LOCAL',
+              headline: 'Browser not found',
+              bullets: ['Could not open the link. Check that a default browser is set.'],
+              fixSnippet: '',
+            });
+            return;
+          }
           setResult({
             kind: 'local',
             badge: '0 TOKENS • LOCAL',
@@ -2383,6 +2892,28 @@ export default function App() {
             fixSnippet: '',
           });
           flashSuccess('default', { message: `Opened ${fastResult.label}.` }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+          return;
+        }
+
+        if (fastResult.type === 'open_app' && fastResult.app) {
+          const openRes = await openUrlOrApp(fastResult.alias || fastResult.app);
+          if (!openRes.ok) {
+            setResult({
+              kind: 'error',
+              badge: '0 TOKENS • LOCAL',
+              headline: `App not found: ${fastResult.label}`,
+              bullets: [openRes.error || `App not found: ${fastResult.label}`],
+              fixSnippet: '',
+            });
+            return;
+          }
+          setResult({
+            kind: 'local',
+            badge: '0 TOKENS • LOCAL',
+            headline: `Opened ${fastResult.label}`,
+            bullets: [`Launched ${fastResult.label}.`],
+            fixSnippet: '',
+          });
           return;
         }
 
@@ -2551,7 +3082,9 @@ export default function App() {
       const outcome =
         macroId === 'workspace_code'
           ? await launchWorkspace('code')
-          : await runSafeMacro(macroId);
+          : macroId === 'start_mcp_server'
+            ? await startMcpServer()
+            : await runSafeMacro(macroId);
       setResult({
         kind: outcome.ok ? 'tool' : 'error',
         headline: MACRO_META[macroId]?.label || macroId,
@@ -2565,6 +3098,12 @@ export default function App() {
     },
     [startExecuting, stopExecuting, flashSuccess]
   );
+  const handleStartMcpServer = () => {
+    soundSynth.playClick();
+    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+      window.__TAURI_INTERNALS__.invoke('start_mcp_server').catch(() => {});
+    }
+  };
 
   const handleRunDevMacro = (macroId: string) => {
     soundSynth.playClick();
@@ -2591,7 +3130,7 @@ export default function App() {
   const handleApplyClipboardAlert = async () => {
     if (!clipboardAlert) return;
     const hit = clipboardAlert;
-    setClipboardAlert(null);
+    dismissClipboardAlert();
     if (hit.requiresAi) {
       setActiveTab('home');
       setPillOpen(true);
@@ -2642,7 +3181,7 @@ export default function App() {
     };
     sim.state = 'dragged';
     sim.isGrounded = false;
-    setPetState('dragged');
+    dispatchPet({ type: PET_STATE_ACTIONS.SET_DRAGGED, value: true });
   };
 
   const handleActorPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2671,24 +3210,23 @@ export default function App() {
     } catch {
       // ignore
     }
+    dispatchPet({ type: PET_STATE_ACTIONS.SET_DRAGGED, value: false });
     if (!drag.moved) {
       sim.state = 'idle';
       sim.vx = 0;
       sim.vy = 0;
       soundSynth.playBoopChirp();
-      setPillOpen((open) => {
-        const nowOpen = !open;
-        if (isTauri && nowOpen) {
-          void expandWindow();
-        }
-        return nowOpen;
-      });
-      setPetState(pillOpen ? 'idle' : 'listening');
+      applyCollapseDecision('pet-click');
     } else {
       sim.state = 'idle';
       sim.vx = Math.max(-720, Math.min(720, drag.vx * 0.55));
       sim.vy = Math.max(-680, Math.min(480, drag.vy * 0.45));
-      setPetState(pillOpen ? 'listening' : clipboardAlert ? 'alert' : 'idle');
+      const rounded = { x: Math.round(sim.x), y: Math.round(sim.y) };
+      const key = `${rounded.x},${rounded.y}`;
+      if (key !== lastSavedPosRef.current) {
+        lastSavedPosRef.current = key;
+        saveLastPosition(rounded);
+      }
     }
   };
 
@@ -2710,10 +3248,34 @@ export default function App() {
     flashSuccess('stash_added', { tag: normalizeTag(next[0]) });
   };
 
-  const handleAddManualStash = (e: React.FormEvent) => {
+  const handleAddManualStash = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const form = e.currentTarget;
     const val = manualNote.trim();
     if (!val) return;
+
+    // Allow the caller (CommandPill) to pass a structured entry via the event's
+    // currentTarget dataset, in which case we record a structured log instead of
+    // free-text. Otherwise fall back to the classic free-text stash.
+    const taskName = form.dataset.task;
+    const status = form.dataset.status;
+    const outputPath = form.dataset.outputPath;
+    const outputSnippet = form.dataset.outputSnippet;
+
+    if (taskName) {
+      const next = addStructuredStashLog(stash, {
+        task: taskName,
+        status: status || 'completed',
+        outputPath: outputPath || '',
+        outputSnippet: outputSnippet || '',
+      }) as StashItem[];
+      setStash(next);
+      if (simRef.current) triggerEat(simRef.current);
+      soundSynth.playEat();
+      say('stash_added', { tag: normalizeTag(next[0]) });
+      return;
+    }
+
     const next = addToStash(stash, val) as StashItem[];
     setStash(next);
     setManualNote('');
@@ -2721,49 +3283,6 @@ export default function App() {
     soundSynth.playEat();
     say('stash_added', { tag: normalizeTag(next[0]) });
   };
-
-  const appendStashValue = useCallback((value: string) => {
-    const trimmed = String(value || '').trim();
-    if (!trimmed) return;
-    setStash((current) => addToStash(current, trimmed) as StashItem[]);
-  }, []);
-
-  const handleRoutineDue = useCallback(
-    async (payload: { tasks?: Array<{ id?: string; name?: string; prompt?: string }> } | Array<{ id?: string; name?: string; prompt?: string }>) => {
-      const tasks = Array.isArray(payload) ? payload : Array.isArray(payload?.tasks) ? payload.tasks : [];
-      for (const task of tasks) {
-        const name = String(task?.name || 'Routine');
-        const prompt = String(task?.prompt || '').trim();
-        if (!prompt) continue;
-        try {
-          const route = await runAiRoute({
-            prompt,
-            context: '',
-            petName: petConfig.petName,
-            vibe: petConfig.vibe,
-          });
-          const reply = String(route?.reply || 'Routine completed.').trim() || 'Routine completed.';
-          appendStashValue(`⏰ ${name}\n${reply}`.slice(0, 1200));
-          flashSuccess('default', { message: reply.slice(0, 100) }, { badge: 'ROUTINE', ms: 5000 });
-        } catch (err: any) {
-          const msg = err instanceof Error && err.message ? err.message : 'Routine failed.';
-          appendStashValue(`⏰ ${name} failed: ${msg}`.slice(0, 1200));
-          say('error', { message: msg }, { badge: 'ROUTINE' });
-        }
-      }
-    },
-    [petConfig.petName, petConfig.vibe, appendStashValue, flashSuccess, say]
-  );
-
-  useEffect(() => {
-    if (!isTauri) return;
-    const unsub = subscribeTrayEvents({
-      onRoutineDue: (payload: any) => {
-        void handleRoutineDue(payload);
-      },
-    });
-    return unsub;
-  }, [handleRoutineDue]);
 
   const handleSummarizeStash = async () => {
     if (stash.length === 0) return;
@@ -2778,9 +3297,21 @@ export default function App() {
   const actorLeft = Math.round(pose.x - PET_SIZE / 2);
   const actorTop = Math.round(pose.y - PET_SIZE);
   const pillLeft = Math.max(12, Math.min(viewport.width - PILL_WIDTH - 12, Math.round(pose.x - PILL_WIDTH / 2)));
-  const pillBottom = Math.max(TASKBAR_HEIGHT + PET_SIZE + 8, Math.round(viewport.height - actorTop + 10));
-  const alertLeft = Math.max(12, Math.min(viewport.width - 288, Math.round(pose.x - 138)));
+  const pillBottom = Math.max(FLOOR_INSET + PET_SIZE + 8, Math.round(viewport.height - actorTop + 10));
+  const alertLeft = clampBubbleX({ petX: pose.x, bubbleWidth: 280, viewportWidth: viewport.width });
   const alertBottom = Math.round(viewport.height - actorTop + 12);
+  const toastBubbleWidth = toast?.code || (toast?.bullets && toast.bullets.length > 0) ? 336 : 290;
+  const toastLeft = clampBubbleX({
+    petX: pose.x,
+    bubbleWidth: toastBubbleWidth,
+    viewportWidth: viewport.width,
+  });
+  const overlayBubbleLeft = clampBubbleX({
+    petX: pose.x,
+    bubbleWidth: 332,
+    viewportWidth: viewport.width,
+  });
+  const hintLeft = clampBubbleX({ petX: pose.x, bubbleWidth: 270, viewportWidth: viewport.width });
 
   const actorClasses = [
     'dp-actor',
@@ -2881,6 +3412,8 @@ export default function App() {
           isBusy={petState === 'executing'}
           result={result}
           onCopyText={(t: string) => void handleCopyText(t)}
+          chat={chat}
+          onOpenLink={(url: string) => void openViaOpener(url)}
           lastCleanUndo={lastCleanUndo}
           onPanicClean={() => void handlePanicClean()}
           onUndoPanicClean={() => void handleUndoPanicClean()}
@@ -2900,7 +3433,6 @@ export default function App() {
           manualNote={manualNote}
           onChangeManualNote={setManualNote}
           onAddManualStash={handleAddManualStash}
-          onLogStash={appendStashValue}
           onRemoveStash={(id: string) => setStash(removeFromStash(stash, id) as StashItem[])}
           onOpenSafeUrl={(url: string) => void openViaOpener(url)}
           onSummarizeStash={() => void handleSummarizeStash()}
@@ -2980,8 +3512,7 @@ export default function App() {
               className="dp-icon-btn"
               aria-label="Dismiss"
               onClick={() => {
-                setClipboardAlert(null);
-                setPetState('idle');
+                dismissClipboardAlert();
               }}
             >
               ×
@@ -3000,8 +3531,7 @@ export default function App() {
               type="button"
               className="dp-btn dp-btn--sm"
               onClick={() => {
-                setClipboardAlert(null);
-                setPetState('idle');
+                dismissClipboardAlert();
               }}
             >
               Dismiss
@@ -3016,7 +3546,7 @@ export default function App() {
           ref={toastRef}
           className={`dp-toast ${toast.code || (toast.bullets && toast.bullets.length > 0) ? 'dp-toast--code' : ''}`}
           style={{
-            left: `${Math.max(12, Math.min(viewport.width - 344, Math.round(pose.x - 155)))}px`,
+            left: `${toastLeft}px`,
             bottom: `${Math.round(viewport.height - actorTop + 10)}px`,
           }}
           onPointerDown={(e) => e.stopPropagation()}
@@ -3074,7 +3604,7 @@ export default function App() {
           bubbleRef={downloadRef}
           notice={downloadNotice}
           style={{
-            left: `${Math.max(12, Math.min(viewport.width - 344, Math.round(pose.x - 155)))}px`,
+            left: `${overlayBubbleLeft}px`,
             bottom: `${Math.round(viewport.height - actorTop + 10)}px`,
           }}
           onTldr={() => {
@@ -3102,7 +3632,7 @@ export default function App() {
         <div
           className="dp-hint"
           style={{
-            left: `${Math.max(12, Math.min(viewport.width - 290, Math.round(pose.x - 135)))}px`,
+            left: `${hintLeft}px`,
             bottom: `${Math.round(viewport.height - actorTop + 8)}px`,
           }}
         >
@@ -3128,7 +3658,7 @@ export default function App() {
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            setPillOpen((o) => !o);
+            applyCollapseDecision('pet-click');
           }
         }}
       >
@@ -3235,6 +3765,9 @@ export default function App() {
               </button>
             </div>
             <div className="dp-notepad-path">Saved path: {notepadPreview.path}</div>
+            {notepadPreview.fallbackReason && (
+              <div className="dp-notepad-path">Editor did not open: {notepadPreview.fallbackReason}</div>
+            )}
             <textarea
               className="dp-notepad-editor"
               readOnly

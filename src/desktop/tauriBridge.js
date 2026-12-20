@@ -1,5 +1,9 @@
 // Safe Tauri v2 bridge with transparent web-preview fallbacks.
 
+import launcherRegistry from '../shared/launcherRegistry.json';
+
+let lastOwnClipboardWrite = '';
+
 export function isTauriEnv() {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
 }
@@ -70,6 +74,44 @@ export async function getMediaStatus() {
   } catch {
     return { playing: false, app: '', title: '' };
   }
+}
+
+/**
+ * Subscribes to Rust `media-status-changed` events (no 5s frontend polling).
+ */
+export function subscribeMediaStatus(handler) {
+  if (typeof handler !== 'function' || !isTauriEnv()) return () => {};
+  const listen = window.__TAURI_EVENT_PLUGIN_INTERNALS__?.listen;
+  if (typeof listen !== 'function') return () => {};
+  let unlisten = null;
+  let disposed = false;
+  Promise.resolve(listen('media-status-changed', (event) => {
+    if (disposed) return;
+    const payload = event && typeof event === 'object' && 'payload' in event ? event.payload : event;
+    if (!payload) return;
+    handler({
+      playing: Boolean(payload.playing),
+      app: typeof payload.app === 'string' ? payload.app : '',
+      title: typeof payload.title === 'string' ? payload.title : '',
+    });
+  }))
+    .then((fn) => {
+      if (typeof fn === 'function') {
+        if (disposed) fn();
+        else unlisten = fn;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    if (typeof unlisten === 'function') {
+      try {
+        unlisten();
+      } catch {
+        // ignore
+      }
+    }
+  };
 }
 
 export async function getWorkArea() {
@@ -152,9 +194,20 @@ export async function readClipboardText() {
 }
 
 export async function writeClipboardText(text) {
+  const value = String(text || '');
+  lastOwnClipboardWrite = value;
+  const invoke = getInvoke();
+  if (invoke) {
+    try {
+      const ok = await invoke('write_clipboard_text', { text: value });
+      if (ok) return true;
+    } catch {
+      // fall through to browser clipboard
+    }
+  }
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
-      await navigator.clipboard.writeText(String(text || ''));
+      await navigator.clipboard.writeText(value);
       return true;
     } catch {
       return false;
@@ -225,6 +278,8 @@ export async function readActiveScreenText() {
         appName: typeof res?.appName === 'string' ? res.appName : '',
         truncated: Boolean(res?.truncated || truncated),
         isMultiPagePdf: Boolean(res?.isMultiPagePdf),
+        encoding: typeof res?.encoding === 'string' ? res.encoding : 'UTF-8',
+        lossy: Boolean(res?.lossy),
         simulated: false,
       };
     } catch {
@@ -232,10 +287,10 @@ export async function readActiveScreenText() {
     }
   }
 
-  // Browser preview step 1: check clipboard if >40 chars
+  // Browser preview step 1: check clipboard if >40 chars and not written by the pet
   const clip = await readClipboardText();
   const clipNorm = normalizeScreenPlainText(clip, 12000);
-  if (clipNorm.text.length > 40) {
+  if (clip !== lastOwnClipboardWrite && clipNorm.text.length > 40) {
     return {
       text: clipNorm.text,
       source: 'clipboard',
@@ -243,6 +298,8 @@ export async function readActiveScreenText() {
       appName: 'Browser',
       truncated: clipNorm.truncated,
       isMultiPagePdf: false,
+      encoding: 'UTF-8',
+      lossy: false,
       simulated: true,
     };
   }
@@ -256,6 +313,8 @@ export async function readActiveScreenText() {
     appName: 'Preview',
     truncated: sample.truncated,
     isMultiPagePdf: false,
+    encoding: 'UTF-8',
+    lossy: false,
     simulated: true,
   };
 }
@@ -268,6 +327,7 @@ function normalizeToolResult(res, fallbackOk) {
       summary: typeof res.summary === 'string' && res.summary ? res.summary : fallbackOk,
       detail: typeof res.detail === 'string' ? res.detail : '',
       movedCount: Number(res.movedCount) || 0,
+      failed: Array.isArray(res.failed) ? res.failed : [],
     };
   }
   return {
@@ -277,6 +337,55 @@ function normalizeToolResult(res, fallbackOk) {
     detail: '',
     movedCount: 0,
   };
+}
+
+export async function panicCleanPreview() {
+  const invoke = getInvoke();
+  if (!invoke) {
+    const today = new Date().toISOString().slice(0, 10);
+    return {
+      ok: true,
+      simulated: true,
+      count: 14,
+      folderTag: today,
+      summary: 'Ready to organize 14 files (preview).',
+      detail: `Docs: 5 · Images: 6 · Zips: 2 · Installers: 1 (${today})`,
+    };
+  }
+  try {
+    const res = await invoke('panic_clean_preview');
+    return {
+      ok: Boolean(res?.ok),
+      simulated: false,
+      count: Number(res?.count) || 0,
+      folderTag: typeof res?.folderTag === 'string' ? res.folderTag : '',
+      summary: typeof res?.summary === 'string' ? res.summary : 'Preview ready.',
+      detail: typeof res?.detail === 'string' ? res.detail : '',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      simulated: false,
+      count: 0,
+      folderTag: '',
+      summary: String(err || 'Could not preview folders.'),
+      detail: '',
+    };
+  }
+}
+
+export async function loadPanicCleanJournal() {
+  const invoke = getInvoke();
+  if (!invoke) return { moves: [], failed: [] };
+  try {
+    const res = await invoke('get_panic_clean_journal');
+    return {
+      moves: Array.isArray(res?.moves) ? res.moves : [],
+      failed: Array.isArray(res?.failed) ? res.failed : [],
+    };
+  } catch {
+    return { moves: [], failed: [] };
+  }
 }
 
 export async function panicClean() {
@@ -291,6 +400,8 @@ export async function panicClean() {
       summary: 'Organized 14 files (preview).',
       detail: `Docs: 5 · Images: 6 · Zips: 2 · Installers: 1 (${today})`,
       moves: [{ from: 'preview', to: 'preview' }],
+      failed: [],
+      lockedCount: 0,
     };
   }
   try {
@@ -303,6 +414,8 @@ export async function panicClean() {
       summary: typeof res?.summary === 'string' ? res.summary : 'Cleanup finished.',
       detail: typeof res?.detail === 'string' ? res.detail : '',
       moves: Array.isArray(res?.moves) ? res.moves : [],
+      failed: Array.isArray(res?.failed) ? res.failed : [],
+      lockedCount: Number(res?.lockedCount) || 0,
     };
   } catch (err) {
     return {
@@ -313,6 +426,8 @@ export async function panicClean() {
       summary: String(err || 'Could not organize folders.'),
       detail: '',
       moves: [],
+      failed: [],
+      lockedCount: 0,
     };
   }
 }
@@ -443,6 +558,31 @@ export async function searchUserFiles(query) {
   return { files, simulated: true };
 }
 
+export async function startMcpServer() {
+  const invoke = getInvoke();
+  if (!invoke) {
+    return {
+      ok: true,
+      simulated: true,
+      summary: 'Browser preview: MCP server start runs natively in the desktop build.',
+    };
+  }
+  try {
+    const res = await invoke('start_mcp_server');
+    return {
+      ok: true,
+      simulated: false,
+      summary: typeof res === 'string' ? res : 'MCP server started.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      simulated: false,
+      summary: String(err || 'Could not start MCP server.'),
+    };
+  }
+}
+
 const PREVIEW_DOCUMENT_TEXT = [
   'Sample document preview text.',
   'This local file reader runs natively via Rust in the desktop build.',
@@ -454,11 +594,29 @@ export async function readLocalDocument(filePath) {
   if (!target) return { ok: false, text: '', error: 'Missing file path.' };
   const invoke = getInvoke();
   if (!invoke) {
-    return { ok: true, simulated: true, text: PREVIEW_DOCUMENT_TEXT, error: '' };
+    return {
+      ok: true,
+      simulated: true,
+      text: PREVIEW_DOCUMENT_TEXT,
+      encoding: 'UTF-8',
+      lossy: false,
+      isMultiPagePdf: false,
+      truncated: false,
+      error: '',
+    };
   }
   try {
-    const text = await invoke('read_local_document', { path: target });
-    return { ok: true, simulated: false, text: typeof text === 'string' ? text : '', error: '' };
+    const res = await invoke('read_local_document_detailed', { path: target });
+    return {
+      ok: true,
+      simulated: false,
+      text: typeof res?.text === 'string' ? res.text : '',
+      encoding: typeof res?.encoding === 'string' ? res.encoding : 'UTF-8',
+      lossy: Boolean(res?.lossy),
+      isMultiPagePdf: Boolean(res?.isMultiPagePdf),
+      truncated: Boolean(res?.truncated),
+      error: '',
+    };
   } catch (err) {
     return { ok: false, simulated: false, text: '', error: String(err || 'Could not read file.') };
   }
@@ -577,10 +735,12 @@ export function sanitizeNoteFilename(raw) {
 /**
  * Saves content to ~/Desktop/DeskPet-Notes/<filename>.txt and opens Notepad/TextEdit in Tauri,
  * returning a simulated preview payload in browser mode.
+ * Set options.overwrite to true after the user confirms replacing an existing note.
  * @param {string} filename
  * @param {string} content
+ * @param {{ overwrite?: boolean }} [options]
  */
-export async function openTextInEditor(filename, content) {
+export async function openTextInEditor(filename, content, options = {}) {
   const safeFile = sanitizeNoteFilename(filename);
   const cleanContent = String(content ?? '');
   const invoke = getInvoke();
@@ -597,6 +757,7 @@ export async function openTextInEditor(filename, content) {
     const resolved = await invoke('open_text_in_editor', {
       filename: safeFile,
       content: cleanContent,
+      overwrite: Boolean(options?.overwrite),
     });
     return {
       ok: true,
@@ -604,15 +765,44 @@ export async function openTextInEditor(filename, content) {
       filename: safeFile,
       path: typeof resolved === 'string' && resolved ? resolved : `~/Desktop/DeskPet-Notes/${safeFile}`,
       content: cleanContent,
+      editorOpened: true,
     };
   } catch (err) {
+    const raw = String(err || '');
+    if (raw.startsWith('OVERWRITE_CONFIRM:')) {
+      return {
+        ok: false,
+        simulated: false,
+        needsOverwrite: true,
+        filename: safeFile,
+        path: raw.slice('OVERWRITE_CONFIRM:'.length),
+        content: cleanContent,
+        error: 'A note with this name already exists.',
+      };
+    }
+    if (raw.startsWith('EDITOR_OPEN_FAILED:')) {
+      const match = raw.match(/^EDITOR_OPEN_FAILED:(.*?\.txt):([\s\S]*)$/i);
+      const savedPath = match ? match[1] : `~/Desktop/DeskPet-Notes/${safeFile}`;
+      const editorError = match ? match[2] : raw.slice('EDITOR_OPEN_FAILED:'.length);
+      return {
+        ok: true,
+        simulated: false,
+        saved: true,
+        editorOpened: false,
+        fallbackPreview: true,
+        filename: safeFile,
+        path: savedPath,
+        content: cleanContent,
+        error: editorError || 'Could not launch native text editor.',
+      };
+    }
     return {
       ok: false,
       simulated: false,
       filename: safeFile,
       path: '',
       content: cleanContent,
-      error: String(err || 'Could not open native text editor.'),
+      error: raw || 'Could not open native text editor.',
     };
   }
 }
@@ -632,8 +822,9 @@ export function subscribeTrayEvents(handlers = {}) {
       .catch(() => {});
   };
 
-  const focusChangedBind = (focused) => {
+  const focusChangedBind = (event) => {
     try {
+      const focused = typeof event === 'boolean' ? event : Boolean(event?.payload);
       if (typeof handlers.onWindowFocusChanged === 'function') {
         handlers.onWindowFocusChanged(focused);
       }
@@ -646,10 +837,17 @@ export function subscribeTrayEvents(handlers = {}) {
   bind('tray:open-hud', handlers.onOpenHud);
   bind('tray:toggle-pause', handlers.onPause);
   bind('tray:open-settings', handlers.onSettings);
-  if (handlers.onRoutineDue) {
-    bind('pixo://routine-due', (event) => handlers.onRoutineDue(event?.payload ?? event));
-  }
   bind('window:focus-changed', focusChangedBind);
+  const displayBind = () => {
+    try {
+      if (typeof handlers.onDisplayMetricsChanged === 'function') {
+        handlers.onDisplayMetricsChanged();
+      }
+    } catch {
+      // ignore
+    }
+  };
+  bind('display-metrics-changed', displayBind);
 
   return () => {
     listeners.forEach((fn) => {
@@ -666,26 +864,52 @@ export function subscribeTrayEvents(handlers = {}) {
  * Opens a URL or app via the Rust open_url_or_app command.
  * @param {string} target - URL (https://...), website name (youtube, github, etc.), or app name (notepad, vscode, etc.)
  */
+/**
+ * Opens a URL or app target using the safe launcher path.
+ */
 export async function openUrlOrApp(target) {
   const trimmed = String(target || '').trim();
   if (!trimmed) return { ok: false, simulated: false, error: 'Missing target.' };
+  const lower = trimmed.toLowerCase();
+  const urlAlias = launcherRegistry.urlAliases[lower];
+  const appAlias = launcherRegistry.appAliases[lower];
+  const resolvedUrl = urlAlias || (isSafeHttpUrl(trimmed) || /^mailto:/i.test(trimmed) ? trimmed : '');
 
   const invoke = getInvoke();
   if (!invoke) {
-    // Browser preview: try to open via window.open or anchor
-    if (isSafeHttpUrl(trimmed)) {
+    // Browser preview: URLs open in a new tab. App launching is desktop-only.
+    if (resolvedUrl && /^https?:/i.test(resolvedUrl)) {
       const a = document.createElement('a');
-      a.href = trimmed;
+      a.href = resolvedUrl;
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
       document.body.appendChild(a);
       a.click();
       a.remove();
-      return { ok: true, simulated: true };
+      return { ok: true, simulated: true, path: resolvedUrl };
     }
-    return { ok: false, simulated: true, error: 'Browser preview: target opening requires desktop build.' };
+    if (appAlias) {
+      return {
+        ok: false,
+        simulated: true,
+        error: `App not found in browser preview: "${trimmed}" needs the desktop app.`,
+      };
+    }
+    if (resolvedUrl) {
+      return { ok: false, simulated: true, error: 'Browser not found or could not open that link in preview.' };
+    }
+    return {
+      ok: false,
+      simulated: true,
+      error: `App not found: "${trimmed}" is not in the launcher registry.`,
+    };
   }
   try {
+    // Route URLs through the allowlisting open_safe_url command.
+    if (resolvedUrl) {
+      await invoke('open_safe_url', { url: resolvedUrl });
+      return { ok: true, simulated: false, path: resolvedUrl };
+    }
     const result = await invoke('open_url_or_app', { target: trimmed });
     return {
       ok: true,
@@ -693,7 +917,25 @@ export async function openUrlOrApp(target) {
       path: typeof result === 'string' ? result : trimmed,
     };
   } catch (err) {
-    return { ok: false, simulated: false, error: String(err || 'Could not open target.') };
+    const message = String(err || '').trim();
+    if (message) return { ok: false, simulated: false, error: message };
+    if (resolvedUrl) {
+      return { ok: false, simulated: false, error: 'Browser not found or could not open URL.' };
+    }
+    return { ok: false, simulated: false, error: `App not found: "${trimmed}" is not in the launcher registry.` };
+  }
+}
+
+/**
+ * Cancels the current Rust file search (cooperative cancellation token).
+ */
+export async function cancelUserFileSearch() {
+  const invoke = getInvoke();
+  if (!invoke) return;
+  try {
+    await invoke('cancel_file_search');
+  } catch {
+    // ignore
   }
 }
 
@@ -722,57 +964,195 @@ export async function findLocalFiles(query) {
 }
 
 /**
- * Reads a local text/code file (up to 6000 chars).
+ * Reads a chunk (up to 6000 chars) of a local text/code file.
+ * Pass the returned nextOffset to continue reading instead of truncating silently.
  * @param {string} filePath
+ * @param {number} [offset]
  */
-export async function readLocalFile(filePath) {
+export async function readLocalFile(filePath, offset = 0) {
   const target = String(filePath || '').trim();
   if (!target) return { ok: false, text: '', error: 'Missing file path.' };
-
-  const invoke = getInvoke();
-  if (!invoke) {
-    return { ok: true, simulated: true, text: 'Browser preview: file reading requires desktop build.' };
-  }
-  try {
-    const text = await invoke('read_local_file', { path: target });
-    return { ok: true, simulated: false, text: typeof text === 'string' ? text : '', error: '' };
-  } catch (err) {
-    return { ok: false, simulated: false, text: '', error: String(err || 'Could not read file.') };
-  }
-}
-
-/**
- * Scaffolds a project folder with generated files and opens it in VS Code.
- * @param {string} projectName
- * @param {Array<{path: string, content: string}>} files
- */
-export async function scaffoldAndOpenVSCode(projectName, files) {
-  const name = String(projectName || 'Starter Project').trim();
-  const filePairs = Array.isArray(files) ? files : [];
-  if (!name) return { ok: false, simulated: false, error: 'Missing project name.' };
 
   const invoke = getInvoke();
   if (!invoke) {
     return {
       ok: true,
       simulated: true,
-      projectPath: `~/Desktop/PIXO_Projects/${name}`,
-      summary: `Browser preview: "${name}" would be created with ${filePairs.length} files and opened in VS Code.`,
+      text: 'Browser preview: file reading requires desktop build.',
+      offset: 0,
+      nextOffset: 0,
+      hasMore: false,
+      totalChars: 0,
+      encoding: 'UTF-8',
+      lossy: false,
+      continued: '',
     };
   }
+  try {
+    const res = await invoke('read_local_file_chunk', {
+      path: target,
+      offset: Math.max(0, Number(offset) || 0),
+    });
+    const hasMore = Boolean(res?.hasMore);
+    const nextOffset = Number(res?.nextOffset) || 0;
+    return {
+      ok: true,
+      simulated: false,
+      text: typeof res?.text === 'string' ? res.text : '',
+      offset: Number(res?.offset) || 0,
+      nextOffset,
+      hasMore,
+      totalChars: Number(res?.totalChars) || 0,
+      encoding: typeof res?.encoding === 'string' ? res.encoding : 'UTF-8',
+      lossy: Boolean(res?.lossy),
+      continued: hasMore ? `continued at character ${nextOffset}` : '',
+      error: '',
+    };
+  } catch (err) {
+    return { ok: false, simulated: false, text: '', error: String(err || 'Could not read file.') };
+  }
+}
+
+/**
+ * Scaffolds a project folder with generated files and opens it in the detected editor.
+ * Phase 5:
+ *   - Validates per-file paths (no traversal, nested dirs preserved).
+ *   - Scaffolds into a temp dir, then atomic rename; rollback on partial failure.
+ *   - Returns PROJECT_EXISTS error separately so the caller can confirm overwrite.
+ *   - Detects VS Code (where code) and falls back to the default editor.
+ *
+ * @param {string} projectName
+ * @param {Array<{path: string, content: string}>} files
+ * @param {Object} [options]
+ * @param {boolean} [options.overwriteConfirm] - when true, auto-confirm overwrite if the
+ *   project already exists (used by the AI route executor after user confirmation).
+ * @returns {Promise<{ok: boolean, simulated?: boolean, projectPath?: string, editor?: string,
+ *   error?: string, needsOverwrite?: boolean, existingPath?: string}>}
+ */
+/**
+ * Generates a deliverable file (csv, slides, docx, md) and opens it.
+ * Output-open failure does NOT lose the generated file — the result always carries
+ * the saved path so the UI can show it with an Open button.
+ *
+ * @param {string} kind - 'csv' | 'slides' | 'doc' | 'md'
+ * @param {string} filename
+ * @param {string} content
+ * @returns {Promise<{ok: boolean, simulated?: boolean, kind?: string, path?: string,
+ *   opened?: boolean, message?: string, error?: string}>}
+ */
+export async function generateDeliverable(kind, filename, content) {
+  const safeKind = String(kind || 'md').trim().toLowerCase();
+  const safeFilename = String(filename || '').trim();
+  const cleanContent = String(content ?? '');
+
+  if (!safeFilename) return { ok: false, simulated: false, error: 'Filename cannot be empty.' };
+  if (!['csv', 'slides', 'doc', 'md'].includes(safeKind)) {
+    return { ok: false, simulated: false, error: `Unknown deliverable kind: ${safeKind}. Supported: csv, slides, doc, md` };
+  }
+
+  // In browser (simulated) mode, show the planned output.
+  if (!getInvoke()) {
+    const ext = safeKind === 'doc' ? 'docx' : safeKind === 'slides' ? 'html' : safeKind === 'md' ? 'md' : 'csv';
+    const name = safeFilename.endsWith('.' + ext) ? safeFilename : `${safeFilename}.${ext}`;
+    return {
+      ok: true,
+      simulated: true,
+      kind: safeKind === 'doc' ? 'docx' : safeKind,
+      path: `~/Desktop/PIXO_Outputs/${name}`,
+      opened: false,
+      message: `Browser preview: "${name}" would be generated and opened.`,
+    };
+  }
+
+  try {
+    const result = await invoke('generate_deliverable', {
+      kind: safeKind,
+      filename: safeFilename,
+      content: cleanContent,
+    });
+    return {
+      ok: true,
+      simulated: false,
+      kind: String(result?.kind || safeKind),
+      path: String(result?.path || ''),
+      opened: Boolean(result?.opened),
+      message: String(result?.message || ''),
+    };
+  } catch (err) {
+    return { ok: false, simulated: false, error: String(err || 'Could not generate deliverable.') };
+  }
+}
+
+export async function scaffoldAndOpenVSCode(projectName, files, options = {}) {
+  const name = String(projectName || 'Starter Project').trim();
+  const filePairs = Array.isArray(files) ? files : [];
+  if (!name) return { ok: false, simulated: false, error: 'Missing project name.' };
+
+  const invoke = getInvoke();
+
+  // Simulated (browser) mode: show the planned result and detect VS Code heuristically.
+  if (!invoke) {
+    const editor =
+      detectEditorName() || `~/Desktop/PIXO_Projects/${name}`;
+    return {
+      ok: true,
+      simulated: true,
+      projectPath: `~/Desktop/PIXO_Projects/${name}`,
+      editor: editor,
+      summary: `Browser preview: "${name}" would be created with ${filePairs.length} files and opened in ${editor}.`,
+    };
+  }
+
   try {
     const result = await invoke('scaffold_and_open_vscode', {
       projectName: name,
       files: filePairs,
     });
+
+    // The Rust side returns "path|editor" on success.
+    if (typeof result === 'string' && result.includes('|')) {
+      const [path, editor] = result.split('|');
+      return {
+        ok: true,
+        simulated: false,
+        projectPath: path,
+        editor: editor || 'vscode',
+      };
+    }
+
     return {
       ok: true,
       simulated: false,
       projectPath: typeof result === 'string' ? result : `~/Desktop/PIXO_Projects/${name}`,
+      editor: 'vscode',
     };
   } catch (err) {
-    return { ok: false, simulated: false, error: String(err || 'Could not scaffold project.') };
+    const raw = String(err || '');
+
+    // Distinct overwrite-confirm gate: project already exists.
+    if (raw.startsWith('PROJECT_EXISTS:')) {
+      const existingPath = raw.slice('PROJECT_EXISTS:'.length);
+      return {
+        ok: false,
+        simulated: false,
+        needsOverwrite: true,
+        existingPath,
+        error: `A project named "${name}" already exists at ${existingPath}.`,
+      };
+    }
+
+    return { ok: false, simulated: false, error: raw || 'Could not scaffold project.' };
   }
+}
+
+/** Best-effort detection of an editor name for the simulated (browser) mode.
+ * Checks for the VS Code CLI on PATH via a colloquial check; falls back to a
+ * generic "default editor" label.
+ */
+function detectEditorName() {
+  if (typeof navigator === 'undefined') return 'default editor';
+  // In the browser we cannot truly run `where code`, so return a descriptive label.
+  return 'VS Code (preview)';
 }
 
 /**

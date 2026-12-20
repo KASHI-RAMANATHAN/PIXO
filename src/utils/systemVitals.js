@@ -71,9 +71,12 @@ export async function fetchSystemVitals() {
     }
   }
 
+  // Phase 7: in a browser preview (no Tauri backend), CPU and RAM are not
+  // observable. We return null so the UI can show "—" instead of fake numbers.
+  // The Battery Status API may still provide a real battery percent.
   const base = {
-    cpuPercent: 18,
-    ramPercent: 46,
+    cpuPercent: null,
+    ramPercent: null,
     batteryPercent,
     isCharging,
     hasBattery,

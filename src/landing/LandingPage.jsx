@@ -284,17 +284,34 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
     toastTimerRef.current = window.setTimeout(() => setDownloadToast(''), 4500);
   };
 
-  const downloadFilename = (() => {
-    const customSlug = (petConfig?.petName || '').trim().replace(/[^a-zA-Z0-9_-]+/g, '_');
-    const baseName = customSlug ? customSlug : 'Pixo';
-    const extension = selectedPlatform === 'macos' ? 'dmg' : 'exe';
-    return `${baseName}_PIXO.${extension}`;
+  // The release asset names are fixed (set by the CI workflow); the download
+  // attribute is set to the same name so the browser keeps the real filename.
+  // The installer binary inside is NOT renamed client-side — what you see in
+  // GitHub Releases is what gets installed.
+  const releaseAssetFilename = (() => {
+    const isMac = selectedPlatform === 'macos';
+    return isMac ? 'Pixo_0.1.0_aarch64.dmg' : 'Pixo_0.1.0_x64-setup.exe';
   })();
 
-  const triggerInstallerDownload = () => {
-    const isMac = selectedPlatform === 'macos';
-    const assetFilename = isMac ? 'Pixo_0.1.0_aarch64.dmg' : 'Pixo_0.1.0_x64-setup.exe';
-    const downloadUrl = `${RELEASE_BASE_URL}${assetFilename}`;
+  const downloadFilename = releaseAssetFilename;
+
+  // SHA-256 checksums are published alongside the release assets.
+  // The checksum file is named <asset>.sha256 and lives at the same release URL.
+  const checksumUrl = `${RELEASE_BASE_URL}${releaseAssetFilename}.sha256`;
+
+  const triggerInstallerDownload = async () => {
+    const downloadUrl = `${RELEASE_BASE_URL}${releaseAssetFilename}`;
+
+    // Try to fetch the SHA-256 checksum so the user can verify the download.
+    let checksum = '';
+    try {
+      const resp = await fetch(checksumUrl);
+      if (resp.ok) {
+        checksum = (await resp.text()).trim();
+      }
+    } catch {
+      // checksum unavailable — download still proceeds
+    }
 
     const a = document.createElement('a');
     a.href = downloadUrl;
@@ -304,11 +321,22 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
     a.click();
     a.remove();
 
+    const isMac = selectedPlatform === 'macos';
     showToastMessage(
       isMac
         ? `Downloading ${downloadFilename} — 1-click install (open .dmg & drag to Applications).`
         : `Downloading ${downloadFilename} — 1-click install (if Windows SmartScreen shows, click "More info" → "Run anyway").`
     );
+
+    // Surface the checksum in the download modal for verification.
+    setDownloadModal({
+      filename: downloadFilename,
+      petType,
+      petName: displayName,
+      vibe,
+      checksum,
+      checksumUrl,
+    });
   };
 
   const handleFreeDownload = () => {
@@ -612,6 +640,20 @@ export default function LandingPage({ petConfig, onUpdateConfig, onOpenOverlay }
               <br />
               {`{ "petType": "${downloadModal.petType}", "petName": "${downloadModal.petName}", "vibe": "${downloadModal.vibe}" }`}
             </div>
+            {downloadModal.checksum && (
+              <div className="dl-modal__checksum">
+                <span className="dl-modal__checksum-label">SHA-256</span>
+                <code className="dl-modal__checksum-code">{downloadModal.checksum}</code>
+                <a
+                  href={downloadModal.checksumUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="dl-modal__checksum-link"
+                >
+                  Verify on GitHub
+                </a>
+              </div>
+            )}
             <ol className="dl-modal__steps">
               <li>Double-click <code>{downloadModal.filename}</code> (all 12+ offline Rust tools + 25k daily fuel included).</li>
               <li>Press <code>Alt+Space</code> anytime to open the Command Pill.</li>

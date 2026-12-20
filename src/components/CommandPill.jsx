@@ -1,11 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { PetSprite } from './PetSprite';
 import { CodeBuilder } from './CodeBuilder';
+import { ChatTab } from './ChatTab';
 import { PET_TYPES, VIBE_OPTIONS } from '../state/petConfig';
 import { FREE_DAILY_TOKEN_LIMIT, formatTokens } from '../state/usageStore';
 import { PIXEL_PROPS, XP_INTERVAL_MS } from '../state/xpStore';
 import { isSafeHttpUrl } from '../desktop/tauriBridge';
-import { runAiRoute } from '../utils/aiClient';
 import { normalizeTag } from '../desktop/pocketStash';
 import { CLIPBOARD_SAMPLES } from '../desktop/clipboardWatcher';
 import { PixelPropIcon } from './DeskProps';
@@ -42,6 +42,8 @@ export function CommandPill({
   isBusy,
   result,
   onCopyText,
+  chat,
+  onOpenLink,
   lastCleanUndo,
   onPanicClean,
   onUndoPanicClean,
@@ -61,7 +63,6 @@ export function CommandPill({
   manualNote,
   onChangeManualNote,
   onAddManualStash,
-  onLogStash,
   onRemoveStash,
   onOpenSafeUrl,
   onSummarizeStash,
@@ -125,6 +126,7 @@ export function CommandPill({
   const [routineName, setRoutineName] = useState('');
   const [routineSchedule, setRoutineSchedule] = useState('every_day_9am');
   const [routinePrompt, setRoutinePrompt] = useState('');
+  const [routineCheckInterval, setRoutineCheckInterval] = useState(null);
   const [licenseInput, setLicenseInput] = useState('');
   const [licenseBusy, setLicenseBusy] = useState(false);
   const [licenseMsg, setLicenseMsg] = useState({ kind: '', text: '' });
@@ -134,6 +136,166 @@ export function CommandPill({
   );
   const [byokMsg, setByokMsg] = useState('');
   const [roleRowOpen, setRoleRowOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [lastMenuTab, setLastMenuTab] = useState(activeTab !== 'chat' ? activeTab : 'home');
+  const chatTabRef = useRef(null);
+  const menuTabRef = useRef(null);
+  const menuListRef = useRef(null);
+
+  const menuItems = [
+    { id: 'home', label: 'Home' },
+    { id: 'build', label: 'Build' },
+    { id: 'stash', label: `Stash${stash.length ? ` (${stash.length})` : ''}` },
+    { id: 'settings', label: 'Settings' },
+  ];
+
+  useEffect(() => {
+    if (activeTab !== 'chat') setLastMenuTab(activeTab);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+    const onPointerDown = (event) => {
+      const target = event.target;
+      if (menuListRef.current?.contains(target)) return;
+      if (menuTabRef.current?.contains(target)) return;
+      setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [menuOpen]);
+
+  // Keep keyboard focus inside the open pill (focus trap).
+  useEffect(() => {
+    const pill = pillRef?.current;
+    if (!pill) return undefined;
+    const getFocusable = () =>
+      Array.from(
+        pill.querySelectorAll(
+          'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter(
+        (el) =>
+          !el.hasAttribute('hidden') &&
+          el.getAttribute('aria-hidden') !== 'true' &&
+          el.getAttribute('role') !== 'menuitemradio'
+      );
+
+    const onKeyDown = (event) => {
+      if (event.key !== 'Tab') return;
+      const items = getFocusable();
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !pill.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !pill.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    pill.addEventListener('keydown', onKeyDown);
+    return () => pill.removeEventListener('keydown', onKeyDown);
+  }, [pillRef]);
+
+  const focusMenuItem = (id) => {
+    window.setTimeout(() => {
+      const item = menuListRef.current?.querySelector(`[data-menu-id="${id}"]`);
+      if (item) item.focus();
+    }, 0);
+  };
+
+  const openMenuDropdown = () => {
+    if (activeTab === 'chat') {
+      onChangeTab(lastMenuTab);
+      setMenuOpen(true);
+      focusMenuItem(lastMenuTab);
+      return;
+    }
+    setMenuOpen(true);
+    focusMenuItem(activeTab);
+  };
+
+  const handleMenuTabClick = () => {
+    if (menuOpen) {
+      setMenuOpen(false);
+      menuTabRef.current?.focus();
+      return;
+    }
+    openMenuDropdown();
+  };
+
+  const handleTopTabKeyDown = (event, id) => {
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      if (id === 'chat') {
+        if (activeTab === 'chat') onChangeTab(lastMenuTab);
+        setMenuOpen(false);
+        menuTabRef.current?.focus();
+      } else {
+        setMenuOpen(false);
+        onChangeTab('chat');
+        chatTabRef.current?.focus();
+      }
+      return;
+    }
+    if (id === 'menu' && event.key === 'ArrowDown') {
+      event.preventDefault();
+      openMenuDropdown();
+    }
+  };
+
+  const selectMenuScreen = (id) => {
+    setMenuOpen(false);
+    onChangeTab(id);
+    window.setTimeout(() => menuTabRef.current?.focus(), 0);
+  };
+
+  const handleMenuListKeyDown = (event) => {
+    const items = Array.from(
+      menuListRef.current?.querySelectorAll('[role="menuitemradio"]') || []
+    );
+    if (items.length === 0) return;
+    const currentIndex = items.indexOf(document.activeElement);
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      setMenuOpen(false);
+      menuTabRef.current?.focus();
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      const nextIndex =
+        currentIndex < 0
+          ? 0
+          : (currentIndex + delta + items.length) % items.length;
+      items[nextIndex].focus();
+      return;
+    }
+    if (event.key === 'Home') {
+      event.preventDefault();
+      items[0].focus();
+      return;
+    }
+    if (event.key === 'End') {
+      event.preventDefault();
+      items[items.length - 1].focus();
+      return;
+    }
+    if (event.key === 'Tab') {
+      setMenuOpen(false);
+    }
+  };
 
   const isUnlimited = Boolean(proState?.active || byokState?.active);
   const showRoleRow = roleRowOpen || Boolean(result?.isResume) || Boolean(String(targetRole || '').trim());
@@ -222,8 +384,13 @@ export function CommandPill({
       setRoutines(Array.isArray(result) ? result : []);
       setRoutineName('');
       setRoutinePrompt('');
-      // Add to stash as a log entry
-      onLogStash?.(`${routineName.trim()} routine saved: ${routineSchedule}`);
+      // Phase 5: structured log entry for the saved routine.
+      onAddManualStash?.({
+        id: `routine_${Date.now()}`,
+        task: `${routineName.trim()} routine`,
+        status: 'saved',
+        time: Date.now(),
+      });
     } catch (err) {
       console.error('Failed to save routine:', err);
     }
@@ -256,37 +423,78 @@ export function CommandPill({
   const runRoutineNow = async (id) => {
     try {
       const result = await window.__TAURI_INTERNALS__.invoke('run_routine_task', { task_id: id });
-      if (!result?.ok || !result?.output) return;
-      // Route through the shared proxy resolver (resolveProxyUrl inside runAiRoute).
-      let reply = String(result.output);
-      try {
-        const route = await runAiRoute({
-          prompt: String(result.output),
-          context: '',
-          petName: petConfig.petName,
-          vibe: petConfig.vibe,
+      if (result?.ok && result?.output) {
+        // Phase 5: structured log entry for the routine run result.
+        onAddManualStash?.({
+          id: `routine_run_${Date.now()}`,
+          task: `Routine: ${result.task_id || 'run'}`,
+          status: 'completed',
+          time: Date.now(),
+          outputSnippet: result.output.substring(0, 1200),
         });
-        reply = String(route?.reply || result.output);
-      } catch (routeErr) {
-        reply = `Routine queued, but AI routing failed: ${routeErr instanceof Error ? routeErr.message : 'unknown error'}`;
-      }
-      onLogStash?.(`🚀 Routine executed: ${reply.slice(0, 400)}`);
-      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
-        await window.__TAURI_INTERNALS__.invoke('set_agent_state', {
-          state: 'success',
-          source: 'routine',
-        });
+        // Trigger pet speech bubble with the result
+        if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+          await window.__TAURI_INTERNALS__.invoke('set_agent_state', {
+            state: 'running',
+            source: 'routine',
+          });
+        }
       }
     } catch (err) {
       console.error('Failed to run routine:', err);
-      onLogStash?.(`🚀 Routine failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
-  // Load routines once; scheduling now lives in the Rust background thread
-  // (emits `pixo://routine-due` to the app root, so routines fire even when this pill is closed).
+  // Start the 30-second interval checker for scheduled tasks
   useEffect(() => {
     loadRoutines();
+    
+    // Check for scheduled tasks every 30 seconds
+    const interval = setInterval(async () => {
+      try {
+        const triggered = await window.__TAURI_INTERNALS__.invoke('check_scheduled_tasks');
+        if (Array.isArray(triggered) && triggered.length > 0) {
+          for (const task of triggered) {
+            // Run each triggered task
+            await window.__TAURI_INTERNALS__.invoke('run_routine_task', { task_id: task.id });
+            
+            // Send to /ai/route for processing
+            const response = await fetch('/ai/route', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ prompt: task.prompt }),
+            });
+            const data = await response.json();
+            
+            // Phase 5: structured log entry for the scheduled task result.
+            onAddManualStash?.({
+              id: `scheduled_${Date.now()}_${task.id}`,
+              task: `Scheduled: ${task.name}`,
+              status: 'completed',
+              time: Date.now(),
+              outputSnippet: (data.text || data.reply || 'Completed').substring(0, 1200),
+            });
+            
+            // Show pet speech bubble
+            if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+              const sanitizedText = (data.text || data.reply || 'Task completed').substring(0, 100);
+              await window.__TAURI_INTERNALS__.invoke('set_agent_state', {
+                state: 'success',
+                source: 'scheduled',
+              });
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Routine check failed:', err);
+      }
+    }, 30000);
+    
+    setRoutineCheckInterval(interval);
+    
+    return () => {
+      if (interval) clearInterval(interval);
+    };
   }, []);
 
   return (
@@ -305,23 +513,39 @@ export function CommandPill({
         </div>
 
         <div className="dp-tabs" role="tablist" aria-label={`${petConfig.petName} menu`}>
-          {[
-            { id: 'home', label: 'Home' },
-            { id: 'build', label: 'Build' },
-            { id: 'stash', label: `Stash${stash.length ? ` (${stash.length})` : ''}` },
-            { id: 'settings', label: 'Set' },
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tab.id}
-              className={`dp-tab ${activeTab === tab.id ? 'dp-tab--active' : ''}`}
-              onClick={() => onChangeTab(tab.id)}
-            >
-              {tab.label}
-            </button>
-          ))}
+          <button
+            ref={chatTabRef}
+            id="dp-tab-chat"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'chat'}
+            aria-controls="dp-panel-chat"
+            tabIndex={activeTab === 'chat' ? 0 : -1}
+            className={`dp-tab ${activeTab === 'chat' ? 'dp-tab--active' : ''}`}
+            onClick={() => {
+              setMenuOpen(false);
+              onChangeTab('chat');
+            }}
+            onKeyDown={(e) => handleTopTabKeyDown(e, 'chat')}
+          >
+            Chat
+          </button>
+          <button
+            ref={menuTabRef}
+            id="dp-tab-menu"
+            type="button"
+            role="tab"
+            aria-selected={activeTab !== 'chat'}
+            aria-controls="dp-panel-menu"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            tabIndex={activeTab !== 'chat' ? 0 : -1}
+            className={`dp-tab ${activeTab !== 'chat' ? 'dp-tab--active' : ''}`}
+            onClick={handleMenuTabClick}
+            onKeyDown={(e) => handleTopTabKeyDown(e, 'menu')}
+          >
+            Menu
+          </button>
         </div>
 
         <button
@@ -332,9 +556,67 @@ export function CommandPill({
         >
           ×
         </button>
+
+        {menuOpen && (
+          <div
+            ref={menuListRef}
+            id="dp-menu-switcher"
+            className="dp-menu-switcher"
+            role="menu"
+            aria-label="Choose a screen"
+            onKeyDown={handleMenuListKeyDown}
+          >
+            {menuItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={activeTab === item.id}
+                data-menu-id={item.id}
+                className={`dp-menu-item ${activeTab === item.id ? 'dp-menu-item--active' : ''}`}
+                onClick={() => selectMenuScreen(item.id)}
+              >
+                <span>{item.label}</span>
+                <span className="dp-menu-check" aria-hidden="true">
+                  {activeTab === item.id ? '●' : ''}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      <div className="dp-pill-body">
+      <div className={`dp-pill-body ${activeTab === 'chat' ? 'dp-pill-body--chat' : ''}`}>
+        {activeTab === 'chat' && (
+          <div
+            className="dp-panel dp-panel--chat"
+            id="dp-panel-chat"
+            role="tabpanel"
+            aria-labelledby="dp-tab-chat"
+          >
+            <ChatTab
+              messages={chat?.messages || []}
+              activeId={chat?.activeId || null}
+              isBusy={Boolean(chat?.isBusy)}
+              petName={petConfig.petName}
+              onSend={chat?.send}
+              onCancel={chat?.cancel}
+              onRetry={chat?.retry}
+              onClear={chat?.clear}
+              onCopyText={onCopyText}
+              onOpenLink={onOpenLink}
+            />
+          </div>
+        )}
+
+        {activeTab !== 'chat' && (
+          <div
+            className="dp-panel"
+            id="dp-panel-menu"
+            role="tabpanel"
+            aria-labelledby="dp-tab-menu"
+            tabIndex={-1}
+          >
         {/* === HOME TAB: Clean front door with 4 real Gen Z actions === */}
         {activeTab === 'home' && (
           <>
@@ -1351,6 +1633,47 @@ export function CommandPill({
                     Connect Gemini CLI
                   </button>
                 </div>
+
+                <div className="dp-hook-backup-ui">
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--sm dp-btn--secondary"
+                    onClick={() => {
+                      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+                        window.__TAURI_INTERNALS__.invoke('backup_agent_hooks', { agent: 'claude-code' })
+                          .then((result) => {
+                            if (result?.ok) {
+                              alert(result.value || 'Claude Code hook config backed up');
+                            } else {
+                              alert(result.error || 'Failed to backup hook config');
+                            }
+                          })
+                          .catch(() => alert('Failed to backup Claude Code hooks'));
+                      }
+                    }}
+                  >
+                    Backup Claude Code Hooks
+                  </button>
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--sm dp-btn--danger"
+                    onClick={() => {
+                      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+                        window.__TAURI_INTERNALS__.invoke('uninstall_agent_hooks', { agent: 'claude-code' })
+                          .then((result) => {
+                            if (result?.ok) {
+                              alert(result.value || 'Claude Code hooks removed and settings restored');
+                            } else {
+                              alert(result.error || 'Failed to uninstall hooks');
+                            }
+                          })
+                          .catch(() => alert('Failed to uninstall Claude Code hooks'));
+                      }
+                    }}
+                  >
+                    Uninstall Claude Code Hooks
+                  </button>
+                </div>
               </div>
 
               <span className="dp-inline-note">
@@ -1530,6 +1853,8 @@ export function CommandPill({
               )}
             </div>
           </>
+        )}
+          </div>
         )}
       </div>
 

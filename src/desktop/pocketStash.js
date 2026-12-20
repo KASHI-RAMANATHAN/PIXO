@@ -1,9 +1,20 @@
 // Smart drag-and-drop Pocket Stash (keeps the last 5 items in localStorage with auto-tagging).
+// Phase 5: routine outputs are stored as structured log entries (task, time, status,
+// outputPath) instead of free-text, while user drops/notes remain free-text.
 
 import { isSafeHttpUrl } from './tauriBridge';
 
 const STASH_KEY = 'deskpet_pocket_stash_v1';
-const MAX_STASH = 5;
+
+/** Maximum number of stash items kept. Caps stash growth so localStorage does not
+ * grow unbounded. Both free-text drops and structured routine logs share this cap.
+ */
+export const MAX_STASH = 50;
+
+/** Separate cap for structured routine log entries — they are more verbose and we
+ * want to keep the most recent ones visible.
+ */
+export const MAX_STRUCTURED_LOGS = 30;
 
 function detectAutoTag(value, explicitKind) {
   const trimmed = String(value || '').trim();
@@ -43,7 +54,7 @@ export function loadStash() {
     if (!Array.isArray(raw)) return [];
     return raw
       .slice(0, MAX_STASH)
-      .filter((it) => it && typeof it.value === 'string')
+      .filter((it) => it && (typeof it.value === 'string' || it.task))
       .map((it) => ({ ...it, tag: normalizeTag(it) }));
   } catch {
     return [];
@@ -91,9 +102,58 @@ export function removeFromStash(current, id) {
   return next;
 }
 
+/** Add a structured routine/output log entry to the stash.
+ * Unlike addToStash (free-text), this carries explicit structured fields:
+ *   task, time, status, outputPath, outputSnippet.
+ * This is used for routine runs, scheduled tasks, and AI-route deliverable results.
+ */
+export function addStructuredStashLog(current, entry) {
+  const item = {
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    task: String(entry.task || '').trim().slice(0, 200) || 'routine',
+    time: typeof entry.time === 'number' ? entry.time : Date.now(),
+    status: String(entry.status || 'completed').trim() || 'completed',
+    outputPath: typeof entry.outputPath === 'string' ? entry.outputPath.trim().slice(0, 500) : '',
+    outputSnippet: typeof entry.outputSnippet === 'string'
+      ? entry.outputSnippet.trim().slice(0, 1200)
+      : '',
+    kind: 'log',
+    tag: 'Note',
+    createdAt: Date.now(),
+  };
+  // Deduplicate by (task + status + time) so duplicate runs don't flood the stash.
+  const deduped = current.filter(
+    (existing) =>
+      !(existing.task === item.task &&
+        existing.status === item.status &&
+        Math.abs((existing.time || 0) - item.time) < 5000)
+  );
+  // Keep structured logs within their own cap, but they share the overall stash cap.
+  const structuredLogs = deduped.filter((it) => it.kind === 'log');
+  const otherItems = deduped.filter((it) => it.kind !== 'log');
+  const nextLogs = [item, ...structuredLogs].slice(0, MAX_STRUCTURED_LOGS);
+  const next = [...nextLogs, ...otherItems].slice(0, MAX_STASH);
+  saveStash(next);
+  return next;
+}
+
 export function formatStashForSummary(items) {
   return items
-    .map((item, idx) => `${idx + 1}. [${normalizeTag(item)}] ${String(item.value || '').trim()}`)
+    .map((item, idx) => {
+      if (item.kind === 'log') {
+        const timeStr = item.time
+          ? new Date(item.time).toLocaleString(undefined, {
+              month: 'short',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+            })
+          : '';
+        const pathLine = item.outputPath ? ` → ${item.outputPath}` : '';
+        return `${idx + 1}. [${item.tag}] ${item.task} (${item.status})${timeStr}${pathLine}`;
+      }
+      return `${idx + 1}. [${normalizeTag(item)}] ${String(item.value || '').trim()}`;
+    })
     .join('\n\n');
 }
 

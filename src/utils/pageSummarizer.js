@@ -417,6 +417,73 @@ export function summarizeTextExtractive(rawText, options = {}) {
 }
 
 /**
+ * Splits long text into paragraph/sentence-friendly chunks for map-reduce summarization.
+ */
+export function splitIntoChunks(rawText, chunkChars = MAX_ARTICLE_CHARS) {
+  const text = String(rawText || '').trim();
+  const size = Math.max(800, Number(chunkChars) || MAX_ARTICLE_CHARS);
+  if (!text) return [];
+  if (text.length <= size) return [text];
+  const chunks = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(text.length, start + size);
+    if (end < text.length) {
+      const window = text.slice(start, end);
+      const breakAt = Math.max(window.lastIndexOf('\n\n'), window.lastIndexOf('\n'), window.lastIndexOf('. '));
+      if (breakAt > size * 0.45) {
+        end = start + breakAt + (window[breakAt] === '.' ? 1 : 0);
+      }
+    }
+    const piece = text.slice(start, end).trim();
+    if (piece) chunks.push(piece);
+    start = end;
+    while (start < text.length && /\s/.test(text[start])) start += 1;
+  }
+  return chunks;
+}
+
+/**
+ * Map-reduce summarization for long/multi-page documents: map each chunk to its top
+ * sentences, then reduce the mapped bullets into the final TL;DR (no hard truncate).
+ */
+export function summarizeMapReduce(rawText, options = {}) {
+  const cleaned = String(rawText || '').trim();
+  const maxBullets = Math.max(1, Math.min(5, Number(options.maxBullets) || 3));
+  const maxBulletChars = Number(options.maxBulletChars) || 190;
+  const chunks = splitIntoChunks(cleaned, options.chunkChars || MAX_ARTICLE_CHARS);
+  if (chunks.length <= 1) {
+    return summarizeTextExtractive(cleaned, options);
+  }
+  const mapped = [];
+  chunks.forEach((chunk, idx) => {
+    const part = summarizeTextExtractive(chunk, {
+      title: options.title,
+      maxBullets: Math.max(2, maxBullets),
+      maxBulletChars,
+    });
+    part.bullets.forEach((bullet, order) => {
+      mapped.push({ idx, order, text: bullet });
+    });
+  });
+  const joined = mapped.map((m) => m.text).join('\n');
+  const reduced = summarizeTextExtractive(joined, {
+    title: options.title,
+    maxBullets,
+    maxBulletChars,
+  });
+  const preview = reduced.bullets.length > 0 ? reduced.bullets : mapped.slice(0, maxBullets).map((m) => m.text);
+  const strippedText = cleaned.slice(0, MAX_ARTICLE_CHARS).trimEnd();
+  return {
+    bullets: preview,
+    strippedText,
+    mapReduce: true,
+    chunkCount: chunks.length,
+    estimatedExplainFuel: Math.max(180, Math.min(600, Math.ceil(strippedText.length / 4) + 120)),
+  };
+}
+
+/**
  * Fetches a public URL (via safe Express `/api/pet/fetch-page` SSRF-guarded route,
  * falling back to direct browser fetch when CORS allows) or reads active screen text,
  * strips HTML boilerplate, and builds an instant 0-token 3-bullet TL;DR.
@@ -486,13 +553,16 @@ export async function summarizeWebpageOrScreen({
       };
     }
 
-    const summary = summarizeTextExtractive(article.text, { title: article.title, maxBullets: 3 });
+    const summary = article.text.length > MAX_ARTICLE_CHARS
+      ? summarizeMapReduce(article.text, { title: article.title, maxBullets: 3 })
+      : summarizeTextExtractive(article.text, { title: article.title, maxBullets: 3 });
     return {
       ok: true,
       title: article.title || new URL(safeUrl).hostname,
       url: safeUrl,
       source: 'url',
       bullets: summary.bullets,
+      mapReduce: Boolean(summary.mapReduce),
       strippedText: summary.strippedText,
       estimatedExplainFuel: summary.estimatedExplainFuel,
     };
@@ -509,13 +579,24 @@ export async function summarizeWebpageOrScreen({
 
   const article = extractArticleFromInput(screen.text, screen.windowTitle || '');
   const textToScore = article.text || screen.text;
-  const summary = summarizeTextExtractive(textToScore, { title: article.title, maxBullets: 3 });
+  const useMapReduce = textToScore.length > MAX_ARTICLE_CHARS || Boolean(screen.isMultiPagePdf && screen.truncated);
+  const summary = useMapReduce
+    ? summarizeMapReduce(textToScore, { title: article.title, maxBullets: 3 })
+    : summarizeTextExtractive(textToScore, { title: article.title, maxBullets: 3 });
+  const bullets = [...summary.bullets];
+  if (summary.mapReduce) {
+    bullets.push(`Long document handled with map-reduce across ${summary.chunkCount || 'multiple'} chunks.`);
+  }
+  if (screen.lossy) {
+    bullets.push(`Text encoding: ${screen.encoding || 'windows-1252'} (lossy fallback).`);
+  }
   return {
     ok: true,
     title: article.title || screen.windowTitle || 'Active Page',
     url: '',
     source: screen.source || 'screen',
-    bullets: summary.bullets,
+    bullets,
+    mapReduce: Boolean(summary.mapReduce),
     strippedText: summary.strippedText,
     estimatedExplainFuel: summary.estimatedExplainFuel,
   };
