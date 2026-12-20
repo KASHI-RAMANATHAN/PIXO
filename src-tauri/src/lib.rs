@@ -1569,8 +1569,9 @@ fn sanitize_filename(filename: &str) -> String {
     // Remove path separators and parent dir references
     let without_traversal: String = trimmed
         .chars()
-        .filter(|c| !matches!(c, '\\' | '/' | '..' as &char))
-        .collect();
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect::<String>()
+        .replace("..", "");
     let cleaned: String = without_traversal
         .chars()
         .map(|c| {
@@ -1596,7 +1597,7 @@ pub fn read_active_screen() -> Result<String, String> {
 // === NEW MODULE 11: Coding Agent HTTP Listener (Phase 1) ===
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 static AGENT_STATE: AtomicU64 = AtomicU64::new(0);
 static AGENT_SAY_TEXT: Mutex<Option<String>> = Mutex::new(None);
@@ -3208,25 +3209,6 @@ process.stdout.write(JSON.stringify({ status: 'ready', port: 47621 }) + '\n');
         Ok(())
     }
 
-    #[tauri::command]
-    pub fn generate_deliverable(kind: String, filename: String, content: String) -> Result<super::DeliverableResult, String> {
-        super::generate_deliverable(kind, filename, content)
-    }
-
-    #[tauri::command]
-    pub fn manage_routine(action: String, task: Option<super::RoutineTask>) -> Result<Vec<super::RoutineTask>, String> {
-        super::manage_routine(action, task)
-    }
-
-    #[tauri::command]
-    pub fn run_routine_task(task_id: String) -> Result<super::RoutineResult, String> {
-        super::run_routine_task(task_id)
-    }
-
-    #[tauri::command]
-    pub fn check_scheduled_tasks() -> Result<Vec<super::RoutineTask>, String> {
-        super::check_scheduled_tasks()
-    }
 }
 
 pub fn run() {
@@ -3271,11 +3253,15 @@ pub fn run() {
                 
                 // Listen for focus changes to collapse when clicking outside
                 let win_clone = win.clone();
-                win.on_focus_changed(|{ payload: focused }| {
-                    if !focused {
-                        let _ = win_clone.set_size(tauri::LogicalSize::new(130.0, 150.0));
-                        // Reposition to keep pet anchored
-                        fit_window_to_work_area(&win_clone, 130.0, 150.0);
+                win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::Focused(focused) = event {
+                        let _ = win_clone.emit("pixo://focus-changed", *focused);
+                        let _ = win_clone.emit("window:focus-changed", *focused);
+                        if !*focused {
+                            let _ = win_clone.set_size(tauri::LogicalSize::new(130.0, 150.0));
+                            // Reposition to keep pet anchored
+                            fit_window_to_work_area(&win_clone, 130.0, 150.0);
+                        }
                     }
                 });
             }
@@ -3388,10 +3374,10 @@ pub fn run() {
             commands::set_agent_state,
             commands::get_agent_say_text,
             commands::clear_agent_say_text,
-            commands::generate_deliverable,
-            commands::manage_routine,
-            commands::run_routine_task,
-            commands::check_scheduled_tasks,
+            generate_deliverable,
+            manage_routine,
+            run_routine_task,
+            check_scheduled_tasks,
             vitals_engine::get_system_vitals,
             eyedropper::pick_screen_color,
             content_search::search_file_contents
