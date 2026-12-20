@@ -289,6 +289,26 @@ export function matchFileCommand(rawInput) {
   };
 }
 
+export function matchSummarizeCommand(rawInput) {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return null;
+  
+  // Check for URL-based summarize
+  const urlMatch = trimmed.match(/^(?:tldr|summarize)(?:\s+(https?:\/\/[^\s]+))?/i);
+  if (urlMatch) {
+    const url = urlMatch[1] || '';
+    if (url && isSafeHttpUrl(url)) {
+      return { id: 'summarize_url', url, badge: '0 TOKENS • LOCAL' };
+    }
+    if (!url) {
+      // Just 'tldr' or 'summarize' without URL - handled by AI
+      return { id: 'summarize_trigger', badge: '0 TOKENS • LOCAL' };
+    }
+    return { invalidUrl: true, badge: '0 TOKENS • LOCAL' };
+  }
+  return null;
+}
+
 const NOTE_STOPWORDS = new Set([
   'a', 'an', 'the', 'about', 'for', 'to', 'of', 'on', 'in', 'with', 'and',
   'me', 'my', 'please', 'quick', 'short', 'write', 'draft', 'open', 'notepad', 'textedit',

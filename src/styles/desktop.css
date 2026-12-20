@@ -1797,6 +1797,98 @@ body,
   }
 }
 
+/* Routines / Scheduled Tasks section in Stash tab */
+.dp-routines-section {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dp-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dp-routines-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dp-routines-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.dp-select {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--dp-border);
+  border-radius: 8px;
+  background: var(--dp-obsidian);
+  color: var(--dp-bone);
+  font-family: var(--dp-font-mono);
+  font-size: 11px;
+  padding: 6px 9px;
+  outline: none;
+  cursor: pointer;
+}
+
+.dp-select:focus {
+  border-color: var(--dp-lime);
+}
+
+.dp-routines-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dp-routine-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--dp-obsidian);
+  border: 1px solid var(--dp-border);
+}
+
+.dp-routine-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dp-routine-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dp-lime);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dp-routine-schedule {
+  font-size: 9.5px;
+  color: var(--dp-muted);
+}
+
+.dp-routine-last {
+  font-size: 9px;
+  color: var(--dp-muted);
+  font-family: var(--dp-font-mono);
+}
+
+.dp-routine-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 /* Native text editor browser preview modal */
 .dp-notepad-backdrop {
   position: fixed;

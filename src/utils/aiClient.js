@@ -690,8 +690,10 @@ export async function runAiRoute({ prompt, context = '', petName = 'Bit', vibe =
     err.status = res.status;
     throw err;
   }
+  // Handle answer, actions, and plan types
+  const type = data?.type === 'actions' ? 'actions' : (data?.type === 'plan' ? 'plan' : 'answer');
   return {
-    type: data?.type === 'plan' ? 'plan' : 'answer',
+    type,
     reply: typeof data?.reply === 'string' ? data.reply : '',
     steps: Array.isArray(data?.steps) ? data.steps : [],
     followUpPrompt: typeof data?.followUpPrompt === 'string' && data.followUpPrompt.trim()

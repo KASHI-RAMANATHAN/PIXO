@@ -25,9 +25,11 @@
         "minimizable": false,
         "shadow": false,
         "focus": false,
+        "fullscreen": false,
+        "maximized": false,
         "visible": true,
-        "width": 1280,
-        "height": 720,
+        "width": 130,
+        "height": 150,
         "x": 0,
         "y": 0
       }

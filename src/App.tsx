@@ -23,13 +23,17 @@ import {
   matchCoffeeCommand,
   matchCompressCommand,
   matchEyedropperCommand,
-  matchFileCommand,
   matchGrepCommand,
-  matchLocalCommand,
-  matchNotepadCommand,
   matchOfflineMacroCommand,
   openViaOpener,
 } from './utils/localRouter';
+import {
+  tokenizeCommand,
+  executeFastCommand,
+  capContextForAi,
+  MAX_CONTEXT_CHARS,
+  parseCodeWithAst,
+} from './utils/commandAst';
 import { detectClipboardTool } from './utils/clipboardTools';
 import { runPetAssist, runAiRoute, looksLikeResume, resolveProxyUrl } from './utils/aiClient';
 import { MAX_ARTICLE_CHARS, matchSummarizeCommand, summarizeWebpageOrScreen } from './utils/pageSummarizer';
@@ -104,9 +108,11 @@ import {
   subscribeTrayEvents,
   undoPanicClean,
   writeClipboardText,
+  expandWindow,
+  collapseWindow,
 } from './desktop/tauriBridge';
 
-type PetState = 'idle' | 'listening' | 'executing' | 'coding' | 'success' | 'alert' | 'dragged';
+type PetState = 'idle' | 'listening' | 'executing' | 'coding' | 'success' | 'alert' | 'dragged' | 'thinking' | 'running' | 'editing' | 'review' | 'failed';
 type PillTab = 'home' | 'build' | 'stash' | 'settings';
 type PetType = 'bitbot' | 'mochicat' | 'sprout' | 'kurobear';
 type VibeType = 'bestie' | 'hype' | 'silent';
@@ -239,6 +245,14 @@ interface MediaStatus {
   title: string;
 }
 
+interface TrayHandlers {
+  onToggleHud?: () => void;
+  onOpenHud?: () => void;
+  onPause?: () => void;
+  onSettings?: () => void;
+  onWindowFocusChanged?: (focused: boolean) => void;
+}
+
 interface XpState {
   xp: number;
   totalXpEarned: number;
@@ -358,6 +372,10 @@ export default function App() {
     content: string;
     simulated: boolean;
   } | null>(null);
+
+  const [agentSayText, setAgentSayText] = useState('');
+  const unsubAgentStateRef = useRef<(() => void) | null>(null);
+  const unsubAgentSayRef = useRef<(() => void) | null>(null);
 
   const [stash, setStash] = useState<StashItem[]>(() => loadStash() as StashItem[]);
   const [manualNote, setManualNote] = useState('');
@@ -514,11 +532,17 @@ export default function App() {
       onToggleHud: () => {
         lastTrayToggleAtRef.current = performance.now();
         soundSynth.playClick();
+        if (isTauri) {
+          clickThroughRef.current = false;
+          void setClickThrough(false);
+        }
         setPillOpen((prev) => {
           const next = !prev;
-          if (next && isTauri) {
-            clickThroughRef.current = false;
-            void setClickThrough(false);
+          if (next) {
+            setTimeout(() => {
+              const inp = document.getElementById('dp-pill-input');
+              if (inp) inp.focus();
+            }, 0);
           }
           return next;
         });
@@ -531,6 +555,10 @@ export default function App() {
           void setClickThrough(false);
         }
         setPillOpen(true);
+        setTimeout(() => {
+          const inp = document.getElementById('dp-pill-input');
+          if (inp) inp.focus();
+        }, 0);
       },
       onPause: () => setPaused((p) => !p),
       onSettings: () => {
@@ -541,14 +569,60 @@ export default function App() {
         }
         setActiveTab('settings');
         setPillOpen(true);
+        setTimeout(() => {
+          const inp = document.getElementById('dp-pill-input');
+          if (inp) inp.focus();
+        }, 0);
+      },
+      onWindowFocusChanged: (focused: boolean) => {
+        if (isTauri && !focused) {
+          setPillOpen(false);
+          void collapseWindow();
+        }
       },
     });
+
+    // Listen for coding-agent state changes from external IDE/CLI hooks
+    if (isTauri) {
+      const unsubAgentState = window.__TAURI_EVENT_PLUGIN_INTERNALS__?.listen('pixo://agent-state', (event) => {
+        try {
+          const data = event.payload;
+          if (data?.state) {
+            const state = String(data.state);
+            if (['thinking', 'running', 'editing', 'review', 'failed', 'success', 'idle'].includes(state)) {
+              setPetState(state as PetState);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      });
+      const unsubAgentSay = window.__TAURI_EVENT_PLUGIN_INTERNALS__?.listen('pixo://agent-say', (event) => {
+        try {
+          const data = event.payload;
+          if (data?.text) {
+            const text = String(data.text);
+            if (text && text.length > 0) {
+              setAgentSayText(text);
+              setTimeout(() => setAgentSayText(''), 4000);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      });
+      // Store unsubscribers for cleanup
+      unsubAgentStateRef.current = unsubAgentState;
+      unsubAgentSayRef.current = unsubAgentSay;
+    }
 
     const hintTimer = window.setTimeout(() => setShowHint(false), 6200);
     return () => {
       mounted = false;
       window.removeEventListener('resize', onResize);
       unsubTray();
+      if (unsubAgentStateRef.current) unsubAgentStateRef.current();
+      if (unsubAgentSayRef.current) unsubAgentSayRef.current();
       window.clearTimeout(hintTimer);
       if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
       if (progressTimerRef.current) window.clearInterval(progressTimerRef.current);
@@ -617,23 +691,33 @@ export default function App() {
     }
   }, [pillOpen, clipboardAlert, checkClipboardForTool]);
 
-  // CommandOrControl+Shift+P (Ctrl+Shift+P / Cmd+Shift+P) toggles command pill; Escape closes it
+  // Alt+Space toggles command pill; Ctrl+Alt+P fallback; Esc/Escape closes it; click pet reopens.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (viewMode !== 'overlay') return;
-      const isCmdShiftP =
+      const isAltSpace =
+        e.altKey &&
+        (e.code === 'Space' || e.code === 'NumpadSpace') &&
+        !e.ctrlKey &&
+        !e.metaKey;
+      const isCtrlAltP =
         (e.ctrlKey || e.metaKey) &&
-        e.shiftKey &&
-        !e.altKey &&
+        e.altKey &&
         (e.code === 'KeyP' || e.key.toLowerCase() === 'p');
-      if (isCmdShiftP) {
+      if (isAltSpace || isCtrlAltP) {
         e.preventDefault();
         if (isTauri && performance.now() - lastTrayToggleAtRef.current < 180) {
           return;
         }
+        if (isTauri) {
+          const emit = window.__TAURI_INTERNALS__?.emit;
+          if (typeof emit === 'function') {
+            emit('tray:toggle-hud');
+          }
+        }
         soundSynth.playClick();
         setPillOpen((o) => !o);
-      } else if (e.key === 'Escape') {
+      } else if (e.key === 'Escape' || e.key === 'Escape') {
         setPendingConfirm(null);
         setNotepadPreview(null);
         setPillOpen(false);
@@ -1124,11 +1208,12 @@ export default function App() {
       window.clearTimeout(timeoutId);
 
       if (route?.type === 'answer') {
+        // FIX: Render the actual reply text, not "Done"
         const reply = route.reply || 'Done.';
         setResult({
           kind: 'answer',
           badge: 'AI',
-          headline: 'Done',
+          headline: 'AI Response',
           bullets: [reply],
           fixSnippet: '',
         });
@@ -1136,6 +1221,193 @@ export default function App() {
         return;
       }
 
+      // Handle 'actions' type - direct execution of tools without follow-up
+      if (route?.type === 'actions') {
+        const reply = route.reply || 'Done!';
+        const steps = Array.isArray(route?.steps) && route.steps.length > 0 ? route.steps : [];
+        
+        if (steps.length === 0) {
+          setResult({
+            kind: 'answer',
+            badge: 'AI',
+            headline: 'AI Response',
+            bullets: [reply],
+            fixSnippet: '',
+          });
+          flashSuccess('default', { message: reply }, { badge: 'AI', ms: 5000 });
+          return;
+        }
+
+        // Execute each action step
+        let notepadContent = '';
+        let openedTarget = '';
+        let foundFiles: any[] = [];
+        let readContent = '';
+        let screenContent = '';
+
+        for (let i = 0; i < steps.length; i += 1) {
+          const step = steps[i] || {};
+          const tool = String(step.tool || '');
+          
+          setResult({
+            kind: 'info',
+            badge: 'AI ROUTE',
+            headline: `Executing step ${i + 1}/${steps.length}: ${tool}...`,
+            bullets: [],
+            fixSnippet: '',
+          });
+          
+          // Web research steps: show special badge for browser open from web results
+          const isWebResearchStep = tool === 'open_target' && /^https?:\/\//i.test(String(step.target || ''));
+          const displayBadge = isWebResearchStep ? 'WEB' : 'AI ROUTE';
+
+          try {
+            if (tool === 'write_notepad') {
+              const filename = String(step.filename || '').trim() || 'pixo_note';
+              const content = String(step.content || '').trim();
+              if (content) {
+                notepadContent = content;
+                const noteRes = await openTextInEditor(filename, content);
+                if (noteRes.ok) {
+                  setResult({
+                    kind: 'success',
+                    badge: 'NOTEPAD',
+                    headline: `Opened ${filename}.txt in Notepad`,
+                    bullets: [reply],
+                    fixSnippet: content,
+                  });
+                } else {
+                  setResult({
+                    kind: 'error',
+                    badge: 'NOTEPAD',
+                    headline: 'Could not open Notepad',
+                    bullets: [noteRes.error || 'Failed to open Notepad'],
+                    fixSnippet: content,
+                  });
+                }
+              }
+            } else if (tool === 'open_target') {
+              const target = String(step.target || '').trim();
+              if (target) {
+                openedTarget = target;
+                // Try to open via opener first, then fall back to open_url_or_app
+                try {
+                  await openViaOpener(target);
+                } catch {
+                  // Fall back to Rust command
+                  const openRes = await openUrlOrApp(target);
+                  if (!openRes.ok) {
+                    setResult({
+                      kind: 'error',
+                      badge: 'OPEN',
+                      headline: 'Could not open target',
+                      bullets: [openRes.error || `Failed to open ${target}`],
+                      fixSnippet: '',
+                    });
+                    return;
+                  }
+                }
+                setResult({
+                  kind: 'success',
+                  badge: 'WEB',
+                  headline: `Opened ${target}`,
+                  bullets: [reply],
+                  fixSnippet: '',
+                });
+              }
+            } else if (tool === 'find_file') {
+              const query = String(step.query || step.arg || q).trim();
+              const searchRes = await searchUserFiles(query);
+              foundFiles = Array.isArray(searchRes?.files) ? searchRes.files : [];
+              setResult({
+                kind: 'files',
+                badge: 'AI ROUTE',
+                headline: foundFiles.length > 0
+                  ? `${foundFiles.length} file${foundFiles.length === 1 ? '' : 's'} for "${query}"`
+                  : `No matches for "${query}"`,
+                bullets: [],
+                fixSnippet: '',
+                files: foundFiles,
+              });
+            } else if (tool === 'read_file') {
+              const path = String(step.path || step.arg || '').trim();
+              if (path) {
+                const doc = await readLocalDocument(path);
+                if (doc?.ok && doc.text) {
+                  readContent = String(doc.text).slice(0, 5000);
+                  setResult({
+                    kind: 'info',
+                    badge: 'AI ROUTE',
+                    headline: `Read ${path}`,
+                    bullets: [`Read ${doc.text.length} characters`],
+                    fixSnippet: '',
+                  });
+                }
+              }
+            } else if (tool === 'read_screen') {
+              const screen = await readActiveScreenText();
+              screenContent = String(screen?.text || '').slice(0, 5000);
+              setResult({
+                kind: 'info',
+                badge: 'AI ROUTE',
+                headline: 'Read screen',
+                bullets: [screenContent ? `${screenContent.length} chars captured` : 'No text captured'],
+                fixSnippet: '',
+              });
+            } else if (tool === 'coding_agent') {
+              const projectName = String(step.projectName || 'Starter Project').trim();
+              const files = Array.isArray(step.files) ? step.files : [];
+              if (files.length > 0) {
+                const filePairs: [string, string][] = files.map((f: any) => [
+                  String(f.path || ''),
+                  String(f.content || ''),
+                ]);
+                const projectRes = await scaffoldAndOpenVSCode(projectName, filePairs);
+                if (projectRes.ok) {
+                  setResult({
+                    kind: 'success',
+                    badge: 'VS CODE',
+                    headline: `Created ${projectName} in VS Code`,
+                    bullets: [reply],
+                    fixSnippet: '',
+                  });
+                } else {
+                  setResult({
+                    kind: 'error',
+                    badge: 'VS CODE',
+                    headline: 'Could not create project',
+                    bullets: [projectRes.error || 'Failed to scaffold project'],
+                    fixSnippet: '',
+                  });
+                }
+              }
+            }
+          } catch (err: any) {
+            const msg = err instanceof Error && err.message ? err.message : 'Step failed.';
+            setResult({
+              kind: 'error',
+              badge: 'AI ROUTE',
+              headline: msg,
+              bullets: [msg],
+              fixSnippet: '',
+            });
+            return;
+          }
+        }
+
+        // Show final result after all actions completed
+        setResult({
+          kind: 'answer',
+          badge: 'AI',
+          headline: 'Done',
+          bullets: [reply],
+          fixSnippet: notepadContent || readContent || screenContent || '',
+        });
+        flashSuccess('default', { message: reply }, { badge: 'AI', ms: 5000 });
+        return;
+      }
+
+      // Handle 'plan' type - gather data then synthesize
       const steps = Array.isArray(route?.steps) && route.steps.length > 0
         ? route.steps
         : [];
@@ -1160,7 +1432,7 @@ export default function App() {
       const stepLabel = (tool: string, arg: string, index: number) => {
         const total = steps.length;
         if (tool === 'find_file') return `Step ${index + 1}/${total}: Finding ${arg || 'files'}...`;
-        if (tool === 'open_path') return `Step ${index + 1}/${total}: Opening path...`;
+        if (tool === 'open_target' || tool === 'open_path') return `Step ${index + 1}/${total}: Opening...`;
         if (tool === 'read_file') return `Step ${index + 1}/${total}: Reading file...`;
         if (tool === 'read_screen') return `Step ${index + 1}/${total}: Reading screen...`;
         return `Step ${index + 1}/${total}: Working...`;
@@ -1170,37 +1442,57 @@ export default function App() {
         const step = steps[i] || {};
         const tool = String(step.tool || '');
         const arg = String(step.arg || '').trim();
+        const query = String(step.query || '').trim();
+        const path = String(step.path || '').trim();
+        
         setResult({
           kind: 'info',
           badge: 'AI ROUTE',
-          headline: stepLabel(tool, arg, i),
+          headline: stepLabel(tool, arg || query || path, i),
           bullets: [],
           fixSnippet: '',
         });
 
         try {
           if (tool === 'find_file') {
-            const searchRes = await searchUserFiles(arg || q);
+            const searchQuery = query || arg || q;
+            const searchRes = await searchUserFiles(searchQuery);
             fileMatches = Array.isArray(searchRes?.files) ? searchRes.files : [];
             setResult({
               kind: 'files',
               badge: 'AI ROUTE',
               headline:
                 fileMatches.length > 0
-                  ? `${fileMatches.length} file${fileMatches.length === 1 ? '' : 's'} for "${arg || q}"`
-                  : `No matches for "${arg || q}"`,
+                  ? `${fileMatches.length} file${fileMatches.length === 1 ? '' : 's'} for "${searchQuery}"`
+                  : `No matches for "${searchQuery}"`,
               bullets: [],
               fixSnippet: '',
               files: fileMatches,
             });
-          } else if (tool === 'open_path') {
-            const target = arg || fileMatches[0]?.path || openedPath;
+          } else if (tool === 'open_target' || tool === 'open_path') {
+            const target = arg || path || (fileMatches[0]?.path || openedPath);
             if (target) {
-              await openPathViaOpener(target);
+              const isWebTarget = /^https?:\/\//i.test(target);
+              const badge = isWebTarget ? 'WEB' : 'AI ROUTE';
+              try {
+                await openViaOpener(target);
+              } catch {
+                const openRes = await openUrlOrApp(target);
+                if (!openRes.ok) {
+                  setResult({
+                    kind: 'error',
+                    badge,
+                    headline: 'Could not open target',
+                    bullets: [openRes.error || `Failed to open ${target}`],
+                    fixSnippet: '',
+                  });
+                  return;
+                }
+              }
               openedPath = target;
             }
           } else if (tool === 'read_file') {
-            const target = arg || fileMatches[0]?.path || openedPath;
+            const target = path || arg || (fileMatches[0]?.path || openedPath);
             if (target) {
               const doc = await readLocalDocument(target);
               if (doc?.ok && doc.text) fileText = String(doc.text).slice(0, 5000);
@@ -2000,7 +2292,7 @@ export default function App() {
     [flashSuccess]
   );
 
-  // Natural language command submit (local deterministic router ALWAYS runs BEFORE AI)
+  // Natural language command submit (token-tree parser ALWAYS runs BEFORE AI)
   const handleSubmitCommand = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
@@ -2008,8 +2300,14 @@ export default function App() {
       if (!q) return;
       setCommand('');
 
-      // Hidden creator shortcut: toggle Pro mode for testing Free vs. Pro
-      if (q.toLowerCase() === '/creator') {
+      // Tokenize and execute fast 0-token commands immediately
+      const token = tokenizeCommand(q);
+      const fastResult = await executeFastCommand(token);
+      if (fastResult.executed) {
+        soundSynth.playClick();
+        
+        // Handle fast command results
+        if (fastResult.type === 'creator') {
         soundSynth.playClick();
         if (proState.active) {
           handleDeactivateLicense();
@@ -2045,196 +2343,147 @@ export default function App() {
         return;
       }
 
-      // 1) Zero-token local file search: `find <query>` / `open <query>`
-      const fileRoute = matchFileCommand(q);
-      if (fileRoute) {
-        soundSynth.playClick();
-        const searchRes = await searchUserFiles(fileRoute.query);
-        const matches = searchRes.files as FileSearchResult[];
-        const scopeNote = searchRes.simulated
-          ? 'Preview mock scanning ~/Downloads, ~/Desktop, ~/Documents, and drives.'
-          : 'Scanned Downloads, Desktop, Documents, and available drives.';
-        setResult({
-          kind: 'files',
-          badge: fileRoute.badge,
-          headline:
-            matches.length > 0
-              ? `${matches.length} file${matches.length === 1 ? '' : 's'} for "${fileRoute.query}"`
-              : `No matches for "${fileRoute.query}"`,
-          bullets: [scopeNote],
-          fixSnippet: '',
-          files: matches,
-        });
-
-        // Compound intent chaining: "find X and summarize/explain/read/open/compress it"
-        if (fileRoute.followUp && matches.length > 0) {
-          const action = fileRoute.followUp;
-          const first = matches[0];
-          if (action === 'open') {
-            await openPathViaOpener(first.path);
-          } else if (action === 'compress') {
-            await handleCompressImage(first.path);
-          } else {
-            const readable = matches.find((m) =>
-              ['pdf', 'docx', 'txt', 'md'].includes(String(m.ext || '').toLowerCase())
-            );
-            if (readable) {
-              const doc = await readLocalDocument(readable.path);
-              if (doc.ok && doc.text) {
-                const verbLabel =
-                  action === 'explain' ? 'Explain' : action === 'read' ? 'Read and summarize' : 'Summarize';
-                await callPetAi({
-                  command: `${verbLabel} this file: ${readable.name}`,
-                  contextText: `File: ${readable.name}\nPath: ${readable.path}\n\n${doc.text}`,
-                  mode: 'page_explain',
-                });
-              } else {
-                setResult({
-                  kind: 'error',
-                  badge: fileRoute.badge,
-                  headline: `Could not read ${readable.name}`,
-                  bullets: [doc.error || 'Text extraction failed for this file.'],
-                  fixSnippet: '',
-                });
-              }
-            } else {
-              setResult({
-                kind: 'info',
-                badge: fileRoute.badge,
-                headline: `Found ${first.name} but it is not a readable document`,
-                bullets: ['Readable formats: .pdf, .docx, .txt, .md'],
-                fixSnippet: '',
-                files: matches,
-              });
-            }
-          }
-        }
-        flashSuccess(
-          'default',
-          {
-            message:
-              matches.length > 0
-                ? `Found ${matches.length} local file${matches.length === 1 ? '' : 's'}.`
-                : `No local files matched "${fileRoute.query}".`,
-          },
-          { badge: fileRoute.badge, ms: 4200 }
-        );
-        return;
-      }
-
-      // 2) Zero-token local web/mail router: yt / gh / search / mail
-      const localRoute = matchLocalCommand(q);
-      if (localRoute) {
-        soundSynth.playClick();
-        await openViaOpener(localRoute.url);
-        setResult({
-          kind: 'local',
-          badge: localRoute.badge,
-          headline: localRoute.headline,
-          bullets: [localRoute.detail],
-          fixSnippet: '',
-          url: localRoute.url,
-          altUrl: localRoute.altUrl,
-          altLabel: localRoute.altLabel,
-        });
-        flashSuccess('default', { message: localRoute.detail }, { badge: localRoute.badge, ms: 4600 });
-        return;
-      }
-
-      // 3) Zero-token local webpage summarizer: `tldr`, `summarize`, `summarize <url>`
-      const sumRoute = matchSummarizeCommand(q);
-      if (sumRoute) {
-        if (sumRoute.invalidUrl) {
-          soundSynth.playClick();
-          setResult({
-            kind: 'info',
-            badge: sumRoute.badge,
-            headline: 'Blocked unsafe URL',
-            bullets: ['Only public http:// or https:// URLs can be summarized.'],
-            fixSnippet: '',
-          });
+      // Handle panic clean and locked in (continue from fast command check above)
+        if (fastResult.type === 'panic_clean') {
+          await handlePanicClean();
           return;
         }
-        await handleLocalSummarize(sumRoute.url);
-        return;
+
+        if (fastResult.type === 'locked_in') {
+          handleToggleLockedIn();
+          return;
+        }
+
+        if (fastResult.type === 'open_web' && fastResult.url) {
+          await openViaOpener(fastResult.url);
+          setResult({
+            kind: 'local',
+            badge: '0 TOKENS • LOCAL',
+            headline: `Opened ${fastResult.label}`,
+            bullets: [fastResult.label],
+            fixSnippet: '',
+          });
+          flashSuccess('default', { message: `Opened ${fastResult.label} in your browser.` }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+          return;
+        }
+
+        if (fastResult.type === 'open_url' && fastResult.url) {
+          await openViaOpener(fastResult.url);
+          setResult({
+            kind: 'local',
+            badge: '0 TOKENS • LOCAL',
+            headline: `Opened ${fastResult.label}`,
+            bullets: [fastResult.label],
+            fixSnippet: '',
+          });
+          flashSuccess('default', { message: `Opened ${fastResult.label}.` }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+          return;
+        }
+
+        if (fastResult.type === 'open_file' && fastResult.path) {
+          const res = await openPathViaOpener(fastResult.path);
+          if (!res.ok) {
+            setResult({
+              kind: 'error',
+              badge: '0 TOKENS • LOCAL',
+              headline: `Could not open ${fastResult.path}`,
+              bullets: [res.error || 'File open failed.'],
+              fixSnippet: '',
+            });
+            return;
+          }
+          setResult({
+            kind: 'local',
+            badge: '0 TOKENS • LOCAL',
+            headline: `Opened ${fastResult.label}`,
+            bullets: ['File opened.'],
+            fixSnippet: '',
+          });
+          flashSuccess('default', { message: `Opened ${fastResult.label}.` }, { badge: '0 TOKENS • LOCAL', ms: 4200 });
+          return;
+        }
+
+        if (fastResult.type === 'find_file' && fastResult.query) {
+          const searchRes = await searchUserFiles(fastResult.query);
+          const matches = searchRes.files as FileSearchResult[];
+          const scopeNote = searchRes.simulated
+            ? 'Preview mock scanning ~/Downloads, ~/Desktop, ~/Documents, and drives.'
+            : 'Scanned Downloads, Desktop, Documents, and available drives.';
+          setResult({
+            kind: 'files',
+            badge: '0 TOKENS • LOCAL',
+            headline:
+              matches.length > 0
+                ? `${matches.length} file${matches.length === 1 ? '' : 's'} for "${fastResult.query}"`
+                : `No matches for "${fastResult.query}"`,
+            bullets: [scopeNote],
+            fixSnippet: '',
+            files: matches,
+          });
+          flashSuccess(
+            'default',
+            {
+              message:
+                matches.length > 0
+                  ? `Found ${matches.length} local file${matches.length === 1 ? '' : 's'}.`
+                  : `No local files matched.`,
+            },
+            { badge: '0 TOKENS • LOCAL', ms: 4200 }
+          );
+          return;
+        }
+
+        // Delegate to existing handler for coffee, compress, eyedropper, grep, macros
+        if (fastResult.route) {
+          if (fastResult.type === 'coffee') {
+            await handleToggleCoffeeMode(fastResult.route.enabled === null ? undefined : fastResult.route.enabled);
+            return;
+          }
+          if (fastResult.type === 'compress') {
+            await handleCompressImage(fastResult.route.target);
+            return;
+          }
+          if (fastResult.type === 'eyedropper') {
+            await handlePickScreenColor();
+            return;
+          }
+          if (fastResult.type === 'grep') {
+            await handleGrepFiles(fastResult.route.keyword);
+            return;
+          }
+          if (fastResult.type === 'macro') {
+            const outcome = await runSafeMacro(fastResult.route.macroId);
+            setResult({
+              kind: outcome.ok ? 'local' : 'error',
+              headline: MACRO_META[fastResult.route.macroId]?.label || fastResult.route.macroId,
+              bullets: [outcome.summary, ...(outcome.detail ? [outcome.detail] : [])],
+              fixSnippet: '',
+            });
+            flashSuccess('default', { message: outcome.summary }, { badge: '0 TOKENS • LOCAL', ms: 3800 });
+            return;
+          }
+          if (fastResult.type === 'local_web') {
+            await openViaOpener(fastResult.route.url);
+            setResult({
+              kind: 'local',
+              badge: '0 TOKENS • LOCAL',
+              headline: fastResult.route.headline,
+              bullets: [fastResult.route.detail],
+              fixSnippet: '',
+            });
+            flashSuccess('default', { message: fastResult.route.detail }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+            return;
+          }
+        }
+
+        // Route notepad/summarize to AI for natural language handling
+        if (fastResult.type === 'notepad_to_ai' || fastResult.type === 'summarize_to_ai') {
+          await handlePlannedCommand(q);
+          return;
+        }
       }
 
-      // 4) Native Notepad / TextEdit writer: `open notepad and write...`, `write a ... in notepad`, `draft ... in notepad`
-      const notepadRoute = matchNotepadCommand(q);
-      if (notepadRoute) {
-        await handleWriteInNotepad(notepadRoute.topic, notepadRoute.filename);
-        return;
-      }
-
-      // 5) Zero-token Coffee Mode (`coffee` / `stay awake`)
-      const coffeeRoute = matchCoffeeCommand(q);
-      if (coffeeRoute) {
-        await handleToggleCoffeeMode(coffeeRoute.enabled === null ? undefined : coffeeRoute.enabled);
-        return;
-      }
-
-      // 6) Zero-token Instant Local Image Compressor (`compress <filename>`)
-      const compressRoute = matchCompressCommand(q);
-      if (compressRoute) {
-        await handleCompressImage(compressRoute.target);
-        return;
-      }
-
-      // 7) Zero-token Screen Pixel Color Eyedropper (`pick color` / `eyedropper`)
-      const eyeRoute = matchEyedropperCommand(q);
-      if (eyeRoute) {
-        await handlePickScreenColor();
-        return;
-      }
-
-      // 8) Zero-token Sub-50ms Parallel Full-Text File Search (`grep <keyword>` / `inside <keyword>`)
-      const grepRoute = matchGrepCommand(q);
-      if (grepRoute) {
-        await handleGrepFiles(grepRoute.keyword);
-        return;
-      }
-
-      // 9) Zero-token Offline OS Macros (`mute`, `dark mode`, `kill port`, `git status`)
-      const macroRoute = matchOfflineMacroCommand(q);
-      if (macroRoute) {
-        soundSynth.playClick();
-        const outcome = await runSafeMacro(macroRoute.macroId);
-        setResult({
-          kind: outcome.ok ? 'local' : 'error',
-          badge: macroRoute.badge,
-          headline: MACRO_META[macroRoute.macroId]?.label || macroRoute.macroId,
-          bullets: [outcome.summary, ...(outcome.detail ? [outcome.detail] : [])],
-          fixSnippet: '',
-        });
-        flashSuccess('default', { message: outcome.summary }, { badge: macroRoute.badge, ms: 3800 });
-        return;
-      }
-
-      const lower = q.toLowerCase();
-      if (lower.includes('panic clean') || (lower.includes('clean') && lower.includes('download'))) {
-        await handlePanicClean();
-        return;
-      }
-      if (lower.includes('lock in') || lower.includes('locked in') || lower.includes('focus')) {
-        handleToggleLockedIn();
-        return;
-      }
-      if (lower === 'fix' || lower.includes('fix code')) {
-        await handleFixCode();
-        return;
-      }
-      if (lower.startsWith('ats') || lower.includes('resume') || lower.includes('cv audit')) {
-        await handleReadScreen(true, targetRole, q);
-        return;
-      }
-      if (lower.startsWith('read screen') || lower.includes("what's on my screen") || lower.includes('whats on my screen') || lower.includes('on my screen')) {
-        await handleReadScreen(false, targetRole, q);
-        return;
-      }
-      if (lower.includes('tl;dr') || lower.includes('tldr') || lower.includes('summarize')) {
-        await handleLocalSummarize(null);
-        return;
-      }
+      // All other natural language goes to AI
       await handlePlannedCommand(q);
     },
     [command, targetRole, proState.active, handlePanicClean, handleToggleLockedIn, handleFixCode, handleReadScreen, handleLocalSummarize, handleWriteInNotepad, handleToggleCoffeeMode, handleCompressImage, handlePickScreenColor, handleGrepFiles, handleActivateLicense, handleDeactivateLicense, handlePlannedCommand, callPetAi, flashSuccess]
@@ -2421,7 +2670,13 @@ export default function App() {
       sim.vx = 0;
       sim.vy = 0;
       soundSynth.playBoopChirp();
-      setPillOpen((open) => !open);
+      setPillOpen((open) => {
+        const nowOpen = !open;
+        if (isTauri && nowOpen) {
+          void expandWindow();
+        }
+        return nowOpen;
+      });
       setPetState(pillOpen ? 'idle' : 'listening');
     } else {
       sim.state = 'idle';
@@ -2837,6 +3092,7 @@ export default function App() {
           size={PET_SIZE}
           facing={pose.facing}
           focusHeadphones={focusActive}
+          speechText={agentSayText}
         />
         <VitalsMoodOverlay mood={vitals?.mood} petState={petState} vitals={vitals} />
         <DeskProps

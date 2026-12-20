@@ -632,10 +632,21 @@ export function subscribeTrayEvents(handlers = {}) {
       .catch(() => {});
   };
 
+  const focusChangedBind = (focused) => {
+    try {
+      if (typeof handlers.onWindowFocusChanged === 'function') {
+        handlers.onWindowFocusChanged(focused);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   bind('tray:toggle-hud', handlers.onToggleHud);
   bind('tray:open-hud', handlers.onOpenHud);
   bind('tray:toggle-pause', handlers.onPause);
   bind('tray:open-settings', handlers.onSettings);
+  bind('window:focus-changed', focusChangedBind);
 
   return () => {
     listeners.forEach((fn) => {
@@ -646,4 +657,166 @@ export function subscribeTrayEvents(handlers = {}) {
       }
     });
   };
+}
+
+/**
+ * Opens a URL or app via the Rust open_url_or_app command.
+ * @param {string} target - URL (https://...), website name (youtube, github, etc.), or app name (notepad, vscode, etc.)
+ */
+export async function openUrlOrApp(target) {
+  const trimmed = String(target || '').trim();
+  if (!trimmed) return { ok: false, simulated: false, error: 'Missing target.' };
+
+  const invoke = getInvoke();
+  if (!invoke) {
+    // Browser preview: try to open via window.open or anchor
+    if (isSafeHttpUrl(trimmed)) {
+      const a = document.createElement('a');
+      a.href = trimmed;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return { ok: true, simulated: true };
+    }
+    return { ok: false, simulated: true, error: 'Browser preview: target opening requires desktop build.' };
+  }
+  try {
+    const result = await invoke('open_url_or_app', { target: trimmed });
+    return {
+      ok: true,
+      simulated: false,
+      path: typeof result === 'string' ? result : trimmed,
+    };
+  } catch (err) {
+    return { ok: false, simulated: false, error: String(err || 'Could not open target.') };
+  }
+}
+
+/**
+ * Searches local files across Desktop, Downloads, Documents, and mounted drives.
+ * @param {string} query
+ */
+export async function findLocalFiles(query) {
+  const trimmed = String(query || '').trim();
+  if (!trimmed) return { files: [], simulated: !isTauriEnv() };
+
+  const invoke = getInvoke();
+  if (!invoke) {
+    // Use existing search as fallback
+    return searchUserFiles(trimmed);
+  }
+  try {
+    const rows = await invoke('find_local_files', { query: trimmed });
+    return {
+      files: Array.isArray(rows) ? rows : [],
+      simulated: false,
+    };
+  } catch {
+    return { files: [], simulated: false };
+  }
+}
+
+/**
+ * Reads a local text/code file (up to 6000 chars).
+ * @param {string} filePath
+ */
+export async function readLocalFile(filePath) {
+  const target = String(filePath || '').trim();
+  if (!target) return { ok: false, text: '', error: 'Missing file path.' };
+
+  const invoke = getInvoke();
+  if (!invoke) {
+    return { ok: true, simulated: true, text: 'Browser preview: file reading requires desktop build.' };
+  }
+  try {
+    const text = await invoke('read_local_file', { path: target });
+    return { ok: true, simulated: false, text: typeof text === 'string' ? text : '', error: '' };
+  } catch (err) {
+    return { ok: false, simulated: false, text: '', error: String(err || 'Could not read file.') };
+  }
+}
+
+/**
+ * Scaffolds a project folder with generated files and opens it in VS Code.
+ * @param {string} projectName
+ * @param {Array<{path: string, content: string}>} files
+ */
+export async function scaffoldAndOpenVSCode(projectName, files) {
+  const name = String(projectName || 'Starter Project').trim();
+  const filePairs = Array.isArray(files) ? files : [];
+  if (!name) return { ok: false, simulated: false, error: 'Missing project name.' };
+
+  const invoke = getInvoke();
+  if (!invoke) {
+    return {
+      ok: true,
+      simulated: true,
+      projectPath: `~/Desktop/PIXO_Projects/${name}`,
+      summary: `Browser preview: "${name}" would be created with ${filePairs.length} files and opened in VS Code.`,
+    };
+  }
+  try {
+    const result = await invoke('scaffold_and_open_vscode', {
+      projectName: name,
+      files: filePairs,
+    });
+    return {
+      ok: true,
+      simulated: false,
+      projectPath: typeof result === 'string' ? result : `~/Desktop/PIXO_Projects/${name}`,
+    };
+  } catch (err) {
+    return { ok: false, simulated: false, error: String(err || 'Could not scaffold project.') };
+  }
+}
+
+/**
+ * Reads text from the active screen/foreground window.
+ */
+export async function readActiveScreen() {
+  const invoke = getInvoke();
+  if (!invoke) {
+    // Fall back to readActiveScreenText which has browser preview
+    return readActiveScreenText();
+  }
+  try {
+    const text = await invoke('read_active_screen');
+    return { ok: true, text: typeof text === 'string' ? text : '', simulated: false };
+  } catch {
+    return { ok: true, text: '', simulated: false };
+  }
+}
+
+/**
+ * Expands the window to 420x540 and shifts Y up by 390px so it expands upward from the pet.
+ */
+export async function expandWindow() {
+  const invoke = getInvoke();
+  if (!invoke) {
+    return { ok: true, simulated: true };
+  }
+  try {
+    await invoke('expand_window');
+    return { ok: true, simulated: false };
+  } catch (err) {
+    return { ok: false, simulated: false, error: String(err || 'Could not expand window.') };
+  }
+}
+
+/**
+ * Collapses the window to 130x150 around the pet avatar.
+ */
+export async function collapseWindow() {
+  const invoke = getInvoke();
+  if (!invoke) {
+    return { ok: true, simulated: true };
+  }
+  try {
+    await invoke('collapse_window');
+    return { ok: true, simulated: false };
+  } catch (err) {
+    return { ok: false, simulated: false, error: String(err || 'Could not collapse window.') };
+  }
 }

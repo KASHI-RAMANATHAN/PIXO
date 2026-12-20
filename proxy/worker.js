@@ -21,6 +21,8 @@ const RESEND_API_URL = 'https://api.resend.com/emails';
 const MODEL_QUICK = 'gemini-3.5-flash-lite';
 const MODEL_HEAVY = 'gemini-3.8-flash';
 const MODEL_HEAVY_FALLBACK = 'gemini-4-hydrogen';
+const MODEL_QUOTA_2 = 'gemini-3.1-flash-lite';
+const MODEL_QUOTA_3 = 'gemma-4-31b-it';
 const MODEL_OPENROUTER_FREE = 'openrouter/free';
 
 const HEAVY_TASKS = new Set(['build', 'build_plan', 'build_file', 'fix_code', 'error_fix']);
@@ -469,6 +471,44 @@ function parseJsonSafe(rawText) {
   }
 }
 
+/**
+ * Parse typed JSON response: {t, r, s} or {type, reply, steps}
+ * Handles both the new compact schema and legacy format.
+ */
+function parseTypedJson(rawText) {
+  const cleaned = stripCodeFences(rawText);
+  try {
+    const obj = JSON.parse(cleaned);
+    if (!obj || typeof obj !== 'object') return null;
+    
+    // New typed schema: {t: 'chat'|'act', r: '...', s: [...]}
+    if (obj.t && typeof obj.t === 'string') {
+      const type = obj.t === 'act' ? 'actions' : (obj.t === 'plan' ? 'plan' : 'answer');
+      return { type, r: String(obj.r || ''), s: obj.s, reply: String(obj.r || '') };
+    }
+    
+    // Legacy schema: {type, reply, steps}
+    if (obj.type && typeof obj.type === 'string') {
+      return obj;
+    }
+    
+    return null;
+  } catch {
+    // Try to extract JSON object from text
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        const obj = JSON.parse(cleaned.slice(start, end + 1));
+        if (obj && typeof obj === 'object' && obj.t) {
+          return { type: obj.t === 'act' ? 'actions' : 'answer', r: String(obj.r || ''), s: obj.s, reply: String(obj.r || '') };
+        }
+      } catch {}
+    }
+    return null;
+  }
+}
+
 async function callGemini({ apiKey, model, prompt, systemPrompt, jsonMode = false, stream = false }) {
   const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:${action}`;
@@ -785,41 +825,74 @@ async function handleAiPlan(request, env, body, corsHeaders) {
   return jsonResponse({ steps, finalInstruction }, 200, corsHeaders);
 }
 
-async function handleAiRoute(request, env, body, corsHeaders) {
+async function handleAiRoute(request, env, body, corsHeaders, cache) {
   const prompt = String(body?.prompt || '').trim().slice(0, 1000);
-  const context = String(body?.context || '').trim().slice(0, 12000);
+  const context = String(body?.context || '').trim().slice(0, 3500);
   if (!prompt) {
     return jsonResponse({ error: 'Missing prompt.' }, 400, corsHeaders);
   }
 
+  // 10-minute in-memory cache for identical read-only prompts
+  const cacheKey = `pixo:${prompt}:${context ? crypto.createHash('sha256').update(context).digest('hex').slice(0, 16) : 'none'}`;
+  const cacheTTL = 10 * 60 * 1000;
+  // Use passed cache (env._cache from worker fetch handler)
+  const inMemoryCache = cache || (globalThis.__pixoCache || (globalThis.__pixoCache = new Map()));
+  const cached = inMemoryCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < cacheTTL) {
+    return jsonResponse(cached.data, 200, corsHeaders);
+  }
+
+  // Compact system instruction under 100 tokens - schema handles enforcement
   const systemInstruction = [
-    'You are a smart router for a desktop pet assistant.',
-    'Return only valid JSON.',
-    'If the request can be answered directly, return: { "type": "answer", "reply": "..." }.',
-    'If the request needs local files or screen data first, return: { "type": "plan", "steps": [ { "tool": "find_file" | "open_path" | "read_file" | "read_screen", "arg": "..." } ], "followUpPrompt": "..." }.',
-    'Use plan only when local file or screen data is required.',
-    'For normal questions or chat, answer directly in one call.',
-    'followUpPrompt should state what to do with gathered data.',
-    'Keep replies concise.',
+    'You are Pixo, a desktop pet router. Return valid JSON ONLY.',
+    'type: "chat" for answers, "act" for multi-step actions.',
+    'For chat: { "t": "chat", "r": "<reply>" }',
+    'For actions: { "t": "act", "r": "<confirmation>", "s": [{"tool":"open","a":"<url>"}, {"tool":"find","a":"<file>"}, {"tool":"read","a":"<path>"}, {"tool":"notepad","a":"<file>","c":"<content>"}, {"tool":"code","a":"<project>","c":"<files>"}, {"tool":"web","a":"<query>"}, {"tool":"deliverable","a":"<kind>","c":"<content>"}] }',
+    'Reply concisely. Show article summary + open URL step for web research.',
   ].join('\n');
+
+  // Typed JSON schema for Gemini responseMimeType
+  const responseSchema = {
+    type: 'object',
+    properties: {
+      t: { type: 'string', enum: ['chat', 'act'], description: 'chat=answer, act=multi-step action' },
+      r: { type: 'string', description: 'reply text shown in chat' },
+      s: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            tool: { type: 'string', enum: ['open', 'find', 'read', 'notepad', 'code', 'web', 'deliverable'], description: 'action tool' },
+            a: { type: 'string', description: 'argument (url, file, path, query, kind)' },
+            c: { type: 'string', description: 'optional content for notepad/code/deliverable' }
+          },
+          required: ['tool', 'a']
+        }
+      }
+    },
+    required: ['t', 'r']
+  };
+
   const userPrompt = `User request: ${prompt}\nContext: ${context || '(none)'}`;
 
   const geminiKey = String(env?.GEMINI_API_KEY || '').trim();
   const openrouterKey = String(env?.OPENROUTER_API_KEY || '').trim();
-  const allowedTools = new Set(['find_file', 'open_path', 'read_file', 'read_screen', 'open_url']);
+  const allowedActionTools = new Set(['open', 'find', 'read', 'notepad', 'code', 'web', 'deliverable']);
 
-  async function tryGemini(model) {
+  async function tryGemini(model, isCodeOrDeliverable = false) {
     if (!geminiKey) throw new Error('No Gemini key');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
     try {
+      const maxTokens = isCodeOrDeliverable ? 1500 : 600;
       const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKey },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemInstruction }] },
+          responseSchema,
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-          generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 700, temperature: 0.2 },
+          generationConfig: { responseMimeType: 'application/json', maxOutputTokens: maxTokens, temperature: 0.3 },
         }),
         signal: controller.signal,
       });
@@ -849,7 +922,7 @@ async function handleAiRoute(request, env, body, corsHeaders) {
             { role: 'user', content: userPrompt },
           ],
           response_format: { type: 'json_object' },
-          max_tokens: 700,
+          max_tokens: 1000,
         }),
         signal: controller.signal,
       });
@@ -857,42 +930,258 @@ async function handleAiRoute(request, env, body, corsHeaders) {
       const data = await res.json();
       const text = String(data?.choices?.[0]?.message?.content || '').trim();
       if (!text) throw new Error('Empty OpenRouter response');
+      // If parseTypedJson fails, try plain JSON parse as fallback
       return text;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  let rawText = '';
-  try {
-    rawText = await tryGemini('gemini-3.5-flash-lite');
-  } catch {
-    try {
-      rawText = await tryGemini('gemini-3.8-flash');
-    } catch {
+  // Web research: uses Gemini with google_search + url_context tools when available,
+  // falls back to DuckDuckGo HTML search via Worker fetch()
+  async function doWebResearch(query) {
+    // Try Gemini with tool use first (gemini-3.5-flash-lite and gemini-3.8-flash support google_search)
+    if (geminiKey) {
       try {
-        rawText = await tryOpenRouter();
-      } catch {
-        rawText = '';
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKey },
+            body: JSON.stringify({
+              tools: [
+                { google_search: {} },
+                { url_context: {} }
+              ],
+              contents: [
+                { role: 'user', parts: [{ text: `Search the web for: ${query}. Find the best article. Return: { "t": "act", "r": "<summary>", "s": [{ "tool": "open", "a": "<url>" }] }` }] }
+              ],
+              generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 1500, temperature: 0.3 },
+            }),
+            signal: controller.signal,
+          });
+          if (res.ok) {
+            const data = await res.json();
+            const parts = data?.candidates?.[0]?.content?.parts;
+            let text = '';
+            if (Array.isArray(parts)) {
+              text = parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('');
+            } else if (parts?.[0]?.text) {
+              text = parts[0].text;
+            }
+            if (text && text.trim()) {
+              // Check if it's a raw URL response (tool use sometimes returns just the URL)
+              const parsed = parseJsonSafe(text);
+              if (parsed && parsed.type === 'actions' && parsed.steps?.length > 0) {
+                return { success: true, result: parsed };
+              }
+              // Try to extract URL from text
+              const urlMatch = text.match(/https?:\/\/[^\s<>"')\]]+/);
+              if (urlMatch) {
+                return { success: true, result: { type: 'actions', reply: text, steps: [{ tool: 'open_target', target: urlMatch[0] }] } };
+              }
+            }
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch (e) {
+        // Gemini web research failed, fall through to DDG
       }
+    }
+
+    // Fallback: DuckDuckGo HTML search via Worker fetch()
+    try {
+      const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+      const searchRes = await fetch(searchUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+      });
+      if (searchRes.ok) {
+        const html = await searchRes.text();
+        // Extract result links from DDG HTML
+        const linkMatches = html.match(/<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/gi);
+        if (linkMatches && linkMatches.length > 0) {
+          const firstResult = linkMatches[0];
+          const hrefMatch = firstResult.match(/href="([^"]+)"/);
+          const titleMatch = firstResult.match(/>([^<]+)</);
+          if (hrefMatch && titleMatch) {
+            let articleUrl = hrefMatch[1];
+            // DDG uses redirect URLs, extract the actual URL
+            const uMatch = articleUrl.match(/uddg=([^&]+)/);
+            if (uMatch) {
+              articleUrl = decodeURIComponent(uMatch[1]);
+            }
+            // Fetch the article content (strip HTML, cap at 5000 chars)
+            try {
+              const articleRes = await fetch(articleUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+              });
+              if (articleRes.ok) {
+                let articleHtml = await articleRes.text();
+                articleHtml = articleHtml.slice(0, 200000); // Cap fetch size
+                // Strip HTML tags
+                const cleanText = articleHtml
+                  .replace(/<head[^>]*>[\s\S]*?<\/head>/gi, '')
+                  .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
+                  .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+                  .replace(/<nav[^>]*>[\s\S]*?<\/nav>/gi, '')
+                  .replace(/<header[^>]*>[\s\S]*?<\/header>/gi, '')
+                  .replace(/<footer[^>]*>[\s\S]*?<\/footer>/gi, '')
+                  .replace(/<[^>]+>/g, ' ') // Strip remaining tags
+                  .replace(/&nbsp;/g, ' ')
+                  .replace(/&amp;/g, '&')
+                  .replace(/&lt;/g, '<')
+                  .replace(/&gt;/g, '>')
+                  .replace(/&quot;/g, '"')
+                  .replace(/&#39;/g, "'")
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                const summaryText = cleanText.slice(0, 5000);
+                return {
+                  success: true,
+                  result: {
+                    t: 'act',
+                    r: `Found article: ${titleMatch[1].trim()}. ${summaryText.substring(0, 500)}...`,
+                    s: [{ tool: 'open', a: articleUrl }]
+                  }
+                };
+              }
+            } catch (fetchErr) {
+              // Article fetch failed, return just the search result
+              return {
+                success: true,
+                result: {
+                  t: 'act',
+                  r: `Found: ${titleMatch[1].trim()}`,
+                  s: [{ tool: 'open', a: articleUrl }]
+                }
+              };
+            }
+          }
+        }
+      }
+    } catch (ddgErr) {
+      // DDG search failed
+    }
+
+    return { success: false, error: 'Could not perform web research' };
+  }
+
+  // Detect if this needs code/deliverable (requires more tokens)
+  const needsCodeOrDeliverable = /\b(code|build|create\s+project|scaffold|deliverable|document|spreadsheet|presentation|slides|csv|html\s+file)\b/i.test(prompt);
+  
+  let rawText = '';
+  const queue = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemma-4-31b-it'];
+  
+  // Detect if this is a web research request
+  const isWebResearch = body?.web_research === true || /\b(search|find|article|news|read\s+about|open\s+the\s+best|summarize\s+(the\s+)?(news|article|web|internet))/i.test(prompt);
+  
+  if (isWebResearch) {
+    // Try web research via Gemini tools or DuckDuckGo fallback
+    const webResult = await doWebResearch(prompt);
+    if (webResult.success) {
+      return jsonResponse(webResult.result, 200, corsHeaders);
+    }
+  }
+  
+  for (const model of queue) {
+    try {
+      rawText = await tryGemini(model, needsCodeOrDeliverable);
+      break;
+    } catch (err) {
+      const status = (err && err.status) || ((err && err.message && err.message.match(/Gemini (\d+)/)) ? Number(err.message.match(/Gemini (\d+)/)?.[1]) : null);
+      if (status === 429 || err && (err.message && err.message.includes('429'))) {
+        continue;
+      }
+      if (err && err.name === 'AbortError') {
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!rawText) {
+    try {
+      rawText = await tryOpenRouter();
+    } catch {
+      rawText = '';
     }
   }
 
-  const parsed = rawText ? parseJsonSafe(rawText) : null;
-  const type = parsed?.type === 'plan' ? 'plan' : 'answer';
+  // Parse typed JSON response: convert {t,r,s} to {type,reply,steps}
+  const parsedTyped = rawText ? parseTypedJson(rawText) : null;
+  const parsed = parsedTyped || (rawText ? parseJsonSafe(rawText) : null);
+  
+  // Handle typed JSON response types
+  const type = parsed?.t === 'act' ? 'actions' : (parsed?.t === 'plan' ? 'plan' : 'answer');
 
   if (type === 'answer') {
-    const reply = typeof parsed?.reply === 'string' && parsed.reply.trim()
-      ? parsed.reply.trim()
-      : 'I could not generate a reply right now.';
-    return jsonResponse({ type: 'answer', reply }, 200, corsHeaders);
+    const reply = parsed?.r && typeof parsed.r === 'string' && parsed.r.trim()
+      ? parsed.r.trim()
+      : (parsed?.reply && typeof parsed.reply === 'string' && parsed.reply.trim() ? parsed.reply.trim() : 'I could not generate a reply right now.');
+    const response = jsonResponse({ type: 'answer', reply }, 200, corsHeaders);
+    // Save to cache (only for GET requests, 10-min TTL)
+    if (request.method === 'GET' && inMemoryCache) {
+      inMemoryCache.set(cacheKey, { data: { type: 'answer', reply }, ts: Date.now() });
+    }
+    return response;
   }
 
+  if (type === 'actions') {
+    const reply = parsed?.r && typeof parsed.r === 'string' && parsed.r.trim()
+      ? parsed.r.trim()
+      : (parsed?.reply && typeof parsed.reply === 'string' && parsed.reply.trim() ? parsed.reply.trim() : 'I could not generate a reply right now.');
+    // Convert new schema {s: [{tool, a, c}]} to {steps: [{tool, target, query, path, content, ...}]}
+    const steps = Array.isArray(parsed?.s) && parsed.s.length > 0
+      ? parsed.s.map((item) => {
+          const tool = String(item?.tool || '').trim();
+          const arg = String(item?.a || '').trim();
+          const content = String(item?.c || '').trim();
+          const step = { tool };
+          if (tool === 'open') step.target = arg;
+          else if (tool === 'find') step.query = arg;
+          else if (tool === 'read') step.path = arg;
+          else if (tool === 'notepad') { step.filename = arg; if (content) step.content = content; }
+          else if (tool === 'code') step.projectName = arg;
+          else if (tool === 'web') step.query = arg;
+          else if (tool === 'deliverable') step.kind = arg;
+          if (content && tool !== 'notepad' && tool !== 'code' && tool !== 'deliverable') step.content = content;
+          return step;
+        })
+      : [];
+
+    if (steps.length === 0) {
+      return jsonResponse({ type: 'answer', reply: reply || 'I could not plan that request.' }, 200, corsHeaders);
+    }
+
+    const response = jsonResponse({ type: 'actions', reply, steps }, 200, corsHeaders);
+    // Save to cache (only for GET requests, 10-min TTL)
+    if (request.method === 'GET' && inMemoryCache) {
+      inMemoryCache.set(cacheKey, { data: { type: 'actions', reply, steps }, ts: Date.now() });
+    }
+    return response;
+  }
+
+  // Plan type for multi-step workflows that need data gathering first
   const steps = Array.isArray(parsed?.steps)
-    ? parsed.steps.map((s) => ({
-        tool: allowedTools.has(String(s?.tool || '').trim()) ? String(s.tool).trim() : 'read_screen',
-        arg: String(s?.arg || '').trim().slice(0, 500),
-      }))
+    ? parsed.steps.map((s) => {
+        const step = {
+          tool: allowedActionTools.has(String(s?.tool || '').trim()) ? String(s.tool).trim() : 'read_screen',
+        };
+        if (s?.filename) step.filename = String(s.filename).trim();
+        if (s?.target) step.target = String(s.target).trim();
+        if (s?.query) step.query = String(s.query).trim();
+        if (s?.path) step.path = String(s.path).trim();
+        if (s?.projectName) step.projectName = String(s.projectName).trim();
+        if (s?.files && Array.isArray(s.files)) {
+          step.files = s.files.map((f) => ({
+            path: String(f?.path || '').trim(),
+            content: String(f?.content || ''),
+          }));
+        }
+        if (s?.content) step.content = String(s.content);
+        return step;
+      })
     : [];
   const followUpPrompt = typeof parsed?.followUpPrompt === 'string' && parsed.followUpPrompt.trim()
     ? parsed.followUpPrompt.trim().slice(0, 500)
@@ -902,12 +1191,23 @@ async function handleAiRoute(request, env, body, corsHeaders) {
     return jsonResponse({ type: 'answer', reply: 'I could not plan that request.' }, 200, corsHeaders);
   }
 
-  return jsonResponse({ type: 'plan', steps, followUpPrompt }, 200, corsHeaders);
+  const response = jsonResponse({ type: 'plan', steps, followUpPrompt }, 200, corsHeaders);
+  // Save to cache (only for GET requests, 10-min TTL)
+  if (request.method === 'GET' && inMemoryCache) {
+    inMemoryCache.set(cacheKey, { data: { type: 'plan', steps, followUpPrompt }, ts: Date.now() });
+  }
+  return response;
 }
 
 export default {
   async fetch(request, env) {
     const corsHeaders = buildCorsHeaders(request, env);
+    
+    // Initialize 10-minute cache on first request
+    if (!env._cacheInitialized) {
+      env._cacheInitialized = true;
+      env._cache = new Map();
+    }
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders });
@@ -960,7 +1260,7 @@ export default {
     }
 
     if (url.pathname === '/ai/route') {
-      return handleAiRoute(request, env, body, corsHeaders);
+      return handleAiRoute(request, env, body, corsHeaders, env._cache);
     }
 
     if (url.pathname === '/dodo/license/validate') {

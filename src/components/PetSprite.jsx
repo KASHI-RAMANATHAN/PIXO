@@ -26,9 +26,19 @@ export function PetSprite({
   size = 128,
   facing = 1,
   focusHeadphones = false,
+  speechText = '',
 }) {
   const [blinking, setBlinking] = useState(false);
   const [tick, setTick] = useState(0);
+  const [speechVisible, setSpeechVisible] = useState(false);
+
+  useEffect(() => {
+    if (speechText) {
+      setSpeechVisible(true);
+      const timer = setTimeout(() => setSpeechVisible(false), 4000);
+      return () => clearTimeout(timer);
+    }
+  }, [speechText]);
 
   const safeType = SPRITES[petType] ? petType : 'bitbot';
   const sprite = SPRITES[safeType];
@@ -56,7 +66,11 @@ export function PetSprite({
 
   // Subtle retro pixel clock
   useEffect(() => {
-    const ms = state === 'executing' || state === 'coding' ? 110 : state === 'alert' ? 150 : 260;
+    const ms = state === 'executing' || state === 'coding' || state === 'thinking' || state === 'running' || state === 'editing' || state === 'review'
+      ? 110
+      : state === 'alert' || state === 'failed'
+        ? 150
+        : 260;
     const id = window.setInterval(() => setTick((t) => (t + 1) % 12), ms);
     return () => window.clearInterval(id);
   }, [state]);
@@ -67,6 +81,26 @@ export function PetSprite({
   const isSuccess = state === 'success';
   const isAlert = state === 'alert';
   const isDragged = state === 'dragged';
+  const isThinking = state === 'thinking';
+  const isRunning = state === 'running';
+  const isEditing = state === 'editing';
+  const isReview = state === 'review';
+  const isFailed = state === 'failed';
+
+  // Determine glow color based on state
+  const glowColor = isThinking || isRunning || isEditing || isReview
+    ? '#B8FF3B'
+    : isFailed
+      ? '#FFBE3D'
+      : isSuccess
+        ? '#B8FF3B'
+        : isListening
+          ? '#B8FF3B'
+          : isCoding
+            ? '#B8FF3B'
+            : 'transparent';
+
+  const isAgentActive = isThinking || isRunning || isEditing || isReview || isFailed || isSuccess;
 
   // Micro pixel shift for expressive cursor tracking inside the 16x16 grid
   const shiftX = Math.max(-0.45, Math.min(0.45, lookX * 0.45)) * (facing < 0 ? -1 : 1);
@@ -78,7 +112,11 @@ export function PetSprite({
       ? (tick % 2 === 0 ? -0.45 : 0)
       : isSuccess
         ? (tick % 2 === 0 ? -0.75 : 0)
-        : (tick % 4 < 2 ? 0 : -0.35);
+        : isThinking || isRunning || isEditing || isReview
+          ? (tick % 3 === 0 ? -0.4 : 0)
+          : isFailed
+            ? (tick % 2 === 0 ? -0.3 : 0)
+            : (tick % 4 < 2 ? 0 : -0.35);
 
   const leafLiftY = tick % 4 < 2 ? 0 : -0.65;
   const alertBounce = tick % 2 === 0 ? 0 : -0.6;
@@ -232,8 +270,8 @@ export function PetSprite({
           </g>
         )}
 
-        {/* Listening glow antenna ping */}
-        {isListening && (
+        {/* Listening glow / agent active glow */}
+        {(isListening || isAgentActive) && (
           <rect
             x="7"
             y="-0.8"
@@ -279,11 +317,36 @@ export function PetSprite({
         </g>
       )}
 
+      {/* Failed indicator (red '!' badge) */}
+      {isFailed && (
+        <g transform={`translate(${facing < 0 ? 0.4 : 12.6}, ${-0.6 + (tick % 2 === 0 ? 0 : -0.3)})`}>
+          <rect x="0" y="0" width="2.8" height="4.2" fill="#0A0A0B" />
+          <rect x="0.3" y="0.3" width="2.2" height="3.6" fill="#FF4444" />
+          <rect x="1.05" y="0.7" width="0.7" height="1.6" fill="#0A0A0B" />
+          <rect x="1.05" y="2.8" width="0.7" height="0.7" fill="#0A0A0B" />
+        </g>
+      )}
+
       {/* Pixel progress bar right under feet during executing or coding */}
       {(isExecuting || isCoding) && (
         <g transform="translate(2.5, 14.3)">
           <rect x="0" y="0" width="11" height="1.4" fill="#0A0A0B" stroke="#242429" strokeWidth="0.25" />
           <rect x="0.5" y="0.35" width={progressWidth} height="0.7" fill="#B8FF3B" />
+        </g>
+      )}
+
+      {/* Speech bubble for agent messages */}
+      {speechVisible && speechText && (
+        <g transform="translate(4, -10)">
+          {/* Bubble background */}
+          <rect x="0" y="0" width="8" height="4" fill="#0A0A0B" stroke="#B8FF3B" strokeWidth="0.2" />
+          {/* Tail pointing down to pet */}
+          <polygon points="3,4 5,4 4,6" fill="#0A0A0B" stroke="#B8FF3B" strokeWidth="0.2" />
+          {/* Text placeholder pixels - show dots for long text */}
+          <rect x="1" y="1.5" width="0.6" height="0.6" fill="#B8FF3B" />
+          <rect x="2.5" y="1.5" width="0.6" height="0.6" fill="#B8FF3B" />
+          <rect x="4" y="1.5" width="0.6" height="0.6" fill="#B8FF3B" />
+          <rect x="5.5" y="1.5" width="0.6" height="0.6" fill="#B8FF3B" opacity="0.5" />
         </g>
       )}
     </svg>

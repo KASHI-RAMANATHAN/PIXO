@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { PetSprite } from './PetSprite';
 import { CodeBuilder } from './CodeBuilder';
 import { PET_TYPES, VIBE_OPTIONS } from '../state/petConfig';
@@ -117,6 +117,13 @@ export function CommandPill({
 }) {
   const [devPackExpanded, setDevPackExpanded] = useState(Boolean(petConfig.devPackEnabled));
   const [byokExpanded, setByokExpanded] = useState(Boolean(byokState?.active));
+
+  // Routines state
+  const [routines, setRoutines] = useState([]);
+  const [routineName, setRoutineName] = useState('');
+  const [routineSchedule, setRoutineSchedule] = useState('every_day_9am');
+  const [routinePrompt, setRoutinePrompt] = useState('');
+  const [routineCheckInterval, setRoutineCheckInterval] = useState(null);
   const [licenseInput, setLicenseInput] = useState('');
   const [licenseBusy, setLicenseBusy] = useState(false);
   const [licenseMsg, setLicenseMsg] = useState({ kind: '', text: '' });
@@ -170,6 +177,154 @@ export function CommandPill({
     setByokInput('');
     setByokMsg('BYOK key cleared from this browser.');
   };
+
+  const formatSchedule = (schedule) => {
+    const scheduleMap = {
+      'every_day_9am': 'Daily 9:00 AM',
+      'every_day_noon': 'Daily 12:00 PM',
+      'every_day_6pm': 'Daily 6:00 PM',
+      'every_2_hours': 'Every 2 hours',
+      'every_hour': 'Every hour',
+      'every_30_minutes': 'Every 30 min',
+      'every_week_monday': 'Every Monday',
+      'every_week_friday': 'Every Friday',
+    };
+    return scheduleMap[schedule] || schedule;
+  };
+
+  const loadRoutines = async () => {
+    try {
+      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+        const result = await window.__TAURI_INTERNALS__.invoke('manage_routine', { action: 'list' });
+        setRoutines(Array.isArray(result) ? result : []);
+      }
+    } catch (err) {
+      console.error('Failed to load routines:', err);
+    }
+  };
+
+  const saveRoutine = async () => {
+    if (!routineName.trim() || !routinePrompt.trim()) return;
+    try {
+      const result = await window.__TAURI_INTERNALS__.invoke('manage_routine', {
+        action: 'add',
+        task: {
+          name: routineName.trim(),
+          schedule: routineSchedule,
+          prompt: routinePrompt.trim(),
+          enabled: true,
+          id: '',
+          last_run: null,
+          last_result: null,
+        },
+      });
+      setRoutines(Array.isArray(result) ? result : []);
+      setRoutineName('');
+      setRoutinePrompt('');
+      // Add to stash as a log entry
+      onAddManualStash?.({
+        id: `routine_${Date.now()}`,
+        value: `${routineName.trim()} routine saved: ${routineSchedule}`,
+      });
+    } catch (err) {
+      console.error('Failed to save routine:', err);
+    }
+  };
+
+  const toggleRoutine = async (id) => {
+    try {
+      const result = await window.__TAURI_INTERNALS__.invoke('manage_routine', {
+        action: 'toggle',
+        task: { id },
+      });
+      setRoutines(Array.isArray(result) ? result : []);
+    } catch (err) {
+      console.error('Failed to toggle routine:', err);
+    }
+  };
+
+  const deleteRoutine = async (id) => {
+    try {
+      const result = await window.__TAURI_INTERNALS__.invoke('manage_routine', {
+        action: 'remove',
+        task: { id },
+      });
+      setRoutines(Array.isArray(result) ? result : []);
+    } catch (err) {
+      console.error('Failed to delete routine:', err);
+    }
+  };
+
+  const runRoutineNow = async (id) => {
+    try {
+      const result = await window.__TAURI_INTERNALS__.invoke('run_routine_task', { task_id: id });
+      if (result?.ok && result?.output) {
+        // Add to stash as a log entry
+        onAddManualStash?.({
+          id: `routine_run_${Date.now()}`,
+          value: `🚀 Routine executed: ${result.output.substring(0, 200)}...`,
+        });
+        // Trigger pet speech bubble with the result
+        if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+          await window.__TAURI_INTERNALS__.invoke('set_agent_state', {
+            state: 'running',
+            source: 'routine',
+          });
+        }
+      }
+    } catch (err) {
+      console.error('Failed to run routine:', err);
+    }
+  };
+
+  // Start the 30-second interval checker for scheduled tasks
+  useEffect(() => {
+    loadRoutines();
+    
+    // Check for scheduled tasks every 30 seconds
+    const interval = setInterval(async () => {
+      try {
+        const triggered = await window.__TAURI_INTERNALS__.invoke('check_scheduled_tasks');
+        if (Array.isArray(triggered) && triggered.length > 0) {
+          for (const task of triggered) {
+            // Run each triggered task
+            await window.__TAURI_INTERNALS__.invoke('run_routine_task', { task_id: task.id });
+            
+            // Send to /ai/route for processing
+            const response = await fetch('/ai/route', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ prompt: task.prompt }),
+            });
+            const data = await response.json();
+            
+            // Add to stash
+            onAddManualStash?.({
+              id: `scheduled_${Date.now()}_${task.id}`,
+              value: `⏰ Scheduled: ${task.name}\n${data.text || data.reply || 'Completed'}`,
+            });
+            
+            // Show pet speech bubble
+            if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+              const sanitizedText = (data.text || data.reply || 'Task completed').substring(0, 100);
+              await window.__TAURI_INTERNALS__.invoke('set_agent_state', {
+                state: 'success',
+                source: 'scheduled',
+              });
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Routine check failed:', err);
+      }
+    }, 30000);
+    
+    setRoutineCheckInterval(interval);
+    
+    return () => {
+      if (interval) clearInterval(interval);
+    };
+  }, []);
 
   return (
     <div
@@ -785,6 +940,111 @@ export function CommandPill({
               </>
             )}
 
+            {/* Routines / Scheduled Tasks */}
+            <div className="dp-routines-section">
+              <div className="dp-routines-head">
+                <div>
+                  <span className="dp-label">Routines</span>
+                  <span className="dp-sublabel">Scheduled tasks that run automatically (local only)</span>
+                </div>
+                <span className="dp-local-badge">Cron Engine</span>
+              </div>
+
+              <div className="dp-routines-form">
+                <input
+                  className="dp-input"
+                  type="text"
+                  placeholder="Task name (e.g. Daily AI News)"
+                  value={routineName}
+                  onChange={(e) => setRoutineName(e.target.value)}
+                  disabled={isBusy}
+                />
+                <select
+                  className="dp-select"
+                  value={routineSchedule}
+                  onChange={(e) => setRoutineSchedule(e.target.value)}
+                  disabled={isBusy}
+                >
+                  <option value="every_day_9am">Every day at 9:00 AM</option>
+                  <option value="every_day_noon">Every day at 12:00 PM</option>
+                  <option value="every_day_6pm">Every day at 6:00 PM</option>
+                  <option value="every_2_hours">Every 2 hours</option>
+                  <option value="every_hour">Every hour</option>
+                  <option value="every_30_minutes">Every 30 minutes</option>
+                  <option value="every_week_monday">Every Monday</option>
+                  <option value="every_week_friday">Every Friday</option>
+                </select>
+                <input
+                  className="dp-input"
+                  type="text"
+                  placeholder="Prompt (e.g. Summarize top AI news)"
+                  value={routinePrompt}
+                  onChange={(e) => setRoutinePrompt(e.target.value)}
+                  disabled={isBusy}
+                />
+                <button
+                  type="button"
+                  className="dp-btn dp-btn--accent dp-btn--sm"
+                  onClick={saveRoutine}
+                  disabled={!routineName.trim() || !routinePrompt.trim() || isBusy}
+                >
+                  Save Routine
+                </button>
+              </div>
+
+              {routines.length > 0 && (
+                <div className="dp-routines-list">
+                  {routines.map((routine) => (
+                    <div key={routine.id} className="dp-routine-item">
+                      <div className="dp-routine-info">
+                        <span className="dp-routine-name">{routine.name}</span>
+                        <span className="dp-routine-schedule">{formatSchedule(routine.schedule)}</span>
+                        {routine.last_run && (
+                          <span className="dp-routine-last">Last: {routine.last_run}</span>
+                        )}
+                      </div>
+                      <div className="dp-routine-actions">
+                        <button
+                          type="button"
+                          className="dp-btn dp-btn--sm"
+                          onClick={() => toggleRoutine(routine.id)}
+                          title={routine.enabled ? 'Disable' : 'Enable'}
+                        >
+                          {routine.enabled ? '⏸' : '▶'}
+                        </button>
+                        <button
+                          type="button"
+                          className="dp-btn dp-btn--sm dp-btn--accent"
+                          onClick={() => runRoutineNow(routine.id)}
+                          title="Run now"
+                        >
+                          ▶
+                        </button>
+                        <button
+                          type="button"
+                          className="dp-btn dp-btn--sm dp-btn--danger"
+                          onClick={() => deleteRoutine(routine.id)}
+                          title="Delete"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {routines.length === 0 && (
+                <div className="dp-empty">
+                  No routines yet. Add a scheduled task above.
+                </div>
+              )}
+
+              <span className="dp-inline-note">
+                Routines run locally when PIXO is open. Triggers send the prompt to /ai/route and log results in Stash.
+              </span>
+            </div>
+
             {/* Focus XP & Pixel Shop (0-token local desk props + Coffee Mode quick switch) */}
             <div className="dp-xp-shop">
               <div className="dp-xp-head">
@@ -1008,6 +1268,131 @@ export function CommandPill({
                   </div>
                 </div>
               )}
+            </div>
+
+            {/* Agent Sidekick Hooks Card */}
+            <div className="dp-settings-card">
+              <div className="dp-settings-head">
+                <span className="dp-label">Agent Sidekick Hooks</span>
+                <span className="dp-local-badge">MCP v1</span>
+              </div>
+
+              <div className="dp-hook-status">
+                <span className="dp-status-line">
+                  <span className="dp-status-dot dp-status-dot--ok" />
+                  127.0.0.1:47621 Active
+                </span>
+              </div>
+
+              <div className="dp-hook-actions">
+                <button
+                  type="button"
+                  className="dp-btn dp-btn--sm dp-btn--accent"
+                  onClick={() => {
+                    // Cycle through states: running -> editing -> failed -> success
+                    const states = ['running', 'editing', 'failed', 'success'];
+                    let i = 0;
+                    const interval = setInterval(() => {
+                      if (i >= states.length) {
+                        clearInterval(interval);
+                        return;
+                      }
+                      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+                        window.__TAURI_INTERNALS__.invoke('set_agent_state', {
+                          state: states[i],
+                          source: 'pixo-test'
+                        }).catch(() => {});
+                      }
+                      i++;
+                    }, 800);
+                  }}
+                >
+                  Test Bubble & States
+                </button>
+
+                <div className="dp-hook-buttons">
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--sm"
+                    onClick={() => {
+                      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+                        window.__TAURI_INTERNALS__.invoke('install_agent_hooks', { agent: 'claude-code' })
+                          .then((result) => {
+                            if (result?.ok) {
+                              alert(result.value || 'Claude Code hooks installed');
+                            } else {
+                              alert(result.error || 'Failed to install hooks');
+                            }
+                          })
+                          .catch(() => alert('Failed to install Claude Code hooks'));
+                      }
+                    }}
+                  >
+                    Connect Claude Code
+                  </button>
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--sm"
+                    onClick={() => {
+                      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+                        window.__TAURI_INTERNALS__.invoke('install_agent_hooks', { agent: 'cursor' })
+                          .then((result) => {
+                            if (result?.ok) {
+                              alert(result.value || 'Cursor hook configured');
+                            } else {
+                              alert(result.error || 'Failed to configure hook');
+                            }
+                          })
+                          .catch(() => alert('Failed to configure Cursor hook'));
+                      }
+                    }}
+                  >
+                    Connect Cursor
+                  </button>
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--sm"
+                    onClick={() => {
+                      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+                        window.__TAURI_INTERNALS__.invoke('install_agent_hooks', { agent: 'opencode' })
+                          .then((result) => {
+                            if (result?.ok) {
+                              alert(result.value || 'OpenCode hook configured');
+                            } else {
+                              alert(result.error || 'Failed to configure hook');
+                            }
+                          })
+                          .catch(() => alert('Failed to configure OpenCode hook'));
+                      }
+                    }}
+                  >
+                    Connect OpenCode
+                  </button>
+                  <button
+                    type="button"
+                    className="dp-btn dp-btn--sm"
+                    onClick={() => {
+                      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+                        window.__TAURI_INTERNALS__.invoke('install_agent_hooks', { agent: 'gemini-cli' })
+                          .then((result) => {
+                            if (result?.ok) {
+                              alert(result.value || 'Gemini CLI hook configured');
+                            } else {
+                              alert(result.error || 'Failed to configure hook');
+                            }
+                          })
+                          .catch(() => alert('Failed to configure Gemini CLI hook'));
+                      }
+                    }}
+                  >
+                    Connect Gemini CLI
+                  </button>
+                </div>
+              </div>
+
+              <span className="dp-inline-note">
+                Hooks connect your IDE/CLI agents to PIXO's pet reactions. Claude Code uses settings.json hooks; others use pixo-hook.js MCP server.
+              </span>
             </div>
 
             {/* 1. Pro Pass Activation */}

@@ -1062,6 +1062,841 @@ $out -join "`n"
 /// 2) Otherwise extracts text from a local .pdf/.txt/.md referenced in the active window title,
 ///    or reads visible foreground accessibility text (skipping password fields).
 /// 3) Normalizes whitespace and caps output at 6,000 characters.
+// === NEW MODULE 5: Write to Notepad ===
+
+/// Writes content to %USERPROFILE%\Desktop\<filename>.txt (defaulting to pixo_note.txt),
+/// launches notepad.exe on the file, and returns the file path.
+pub fn write_to_notepad(filename: Option<String>, content: String) -> Result<String, String> {
+    let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
+    let desktop = home.join("Desktop");
+    let notes_dir = desktop.join("PIXO_Notes");
+    fs::create_dir_all(&notes_dir)
+        .map_err(|e| format!("Could not create PIXO_Notes folder: {}", e))?;
+
+    let safe_filename = match filename {
+        Some(ref f) if !f.trim().is_empty() => {
+            let trimmed = f.trim();
+            let without_ext = trimmed
+                .strip_suffix(".txt")
+                .or_else(|| trimmed.strip_suffix(".TXT"))
+                .unwrap_or(trimmed);
+            if without_ext.chars().any(|c| c.is_control()) {
+                return Err("Invalid filename.".to_string());
+            }
+            without_ext.to_string()
+        }
+        _ => "pixo_note".to_string(),
+    };
+
+    let safe_path = notes_dir.join(format!("{}.txt", safe_filename));
+    if !safe_path.starts_with(&notes_dir) {
+        return Err("Invalid note path.".to_string());
+    }
+
+    fs::write(&safe_path, content.as_bytes())
+        .map_err(|e| format!("Could not save note file: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("notepad.exe")
+            .arg(&safe_path)
+            .spawn()
+            .map_err(|e| format!("Could not launch Notepad: {}", e))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-a", "TextEdit"])
+            .arg(&safe_path)
+            .spawn()
+            .map_err(|e| format!("Could not launch TextEdit: {}", e))?;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if Command::new("xdg-open").arg(&safe_path).spawn().is_err() {
+            let _ = Command::new("gedit").arg(&safe_path).spawn();
+        }
+    }
+
+    Ok(safe_path.to_string_lossy().to_string())
+}
+
+// === NEW MODULE 6: Open URL or App ===
+
+/// Opens URLs, known websites, or Windows apps via cmd /C start "" <target>.
+pub fn open_url_or_app(target: String) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("No target specified.".to_string());
+    }
+
+    let lower = trimmed.to_lowercase();
+
+    // Known websites
+    let website_urls: std::collections::HashMap<&str, &str> = [
+        ("youtube", "https://www.youtube.com"),
+        ("gmail", "https://mail.google.com"),
+        ("github", "https://github.com"),
+        ("chatgpt", "https://chatgpt.com"),
+        ("spotify", "https://open.spotify.com"),
+        ("whatsapp", "https://web.whatsapp.com"),
+        ("google", "https://www.google.com"),
+        ("netflix", "https://www.netflix.com"),
+        ("reddit", "https://www.reddit.com"),
+        ("linkedin", "https://www.linkedin.com"),
+        ("instagram", "https://www.instagram.com"),
+        ("twitter", "https://x.com"),
+        ("x", "https://x.com"),
+    ]
+    .iter()
+    .cloned()
+    .collect();
+
+    let url = if lower.starts_with("http://") || lower.starts_with("https://") {
+        if lower.starts_with("http://") {
+            format!("https://{}", trimmed[7..])
+        } else {
+            trimmed.to_string()
+        }
+    } else if let Some(ws_url) = website_urls.get(lower.as_str()) {
+        ws_url.to_string()
+    } else if lower.starts_with("www.") {
+        format!("https://{}", trimmed)
+    } else {
+        // Windows app names
+        let app_map: std::collections::HashMap<&str, &str> = [
+            ("notepad", "notepad"),
+            ("calc", "calc"),
+            ("cmd", "cmd"),
+            ("command prompt", "cmd"),
+            ("powershell", "powershell"),
+            ("explorer", "explorer"),
+            ("chrome", "chrome"),
+            ("edge", "msedge"),
+            ("vscode", "code"),
+            ("code", "code"),
+            ("visual studio code", "code"),
+        ]
+        .iter()
+        .cloned()
+        .collect();
+
+        if let Some(app) = app_map.get(lower.as_str()) {
+            return run_cmd_start(app);
+        }
+
+        // Assume it's a URL-like thing or file path
+        if trimmed.contains('.') && !trimmed.contains('\\') && !trimmed.contains('/') {
+            format!("https://{}", trimmed)
+        } else {
+            return Err(format!("Unknown target: {}", trimmed));
+        }
+    };
+
+    run_cmd_start(&url)
+}
+
+#[cfg(target_os = "windows")]
+fn run_cmd_start(target: &str) -> Result<String, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "start", "", target]);
+    cmd.spawn()
+        .map_err(|e| format!("Could not open target: {}", e))?;
+    Ok(target.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn run_cmd_start(target: &str) -> Result<String, String> {
+    if target.starts_with("http") {
+        Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Could not open URL: {}", e))?;
+    } else {
+        Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Could not open app: {}", e))?;
+    }
+    Ok(target.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn run_cmd_start(target: &str) -> Result<String, String> {
+    if target.starts_with("http") {
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Could not open URL: {}", e))?;
+    } else {
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Could not open app: {}", e))?;
+    }
+    Ok(target.to_string())
+}
+
+// === NEW MODULE 7: Find Local Files (broader search) ===
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileResult {
+    pub name: String,
+    pub path: String,
+    pub folder: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+/// Scans Desktop, Downloads, Documents, and top-level roots of all mounted drives
+/// (C:\, D:\, E:\, G:\, etc.), including directories. Normalizes case and _/-/spaces
+/// so queries like "TO_IBM" or "to_ibm" find "D:\TO_IBM".
+pub fn find_local_files(query: String) -> Result<Vec<LocalFileResult>, String> {
+    let raw_lower = query.trim().to_lowercase();
+    if raw_lower.is_empty() || raw_lower.len() > 160 {
+        return Ok(Vec::new());
+    }
+
+    let (drive_opt, clean_query) = parse_drive_query(&raw_lower);
+    let query_lower = clean_query.trim().to_string();
+
+    let mut results: Vec<LocalFileResult> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut scan_root = |root: &Path, label: &str, max_depth: usize| {
+        if let Some(ref drive) = drive_opt {
+            if !root.to_string_lossy().starts_with(format!("{}:\\", drive)) {
+                return;
+            }
+        }
+        walk_find_dir_limited(root, label, 1, max_depth, &query_lower, &mut results, &mut seen);
+    };
+
+    // Always scan user folders
+    for (label, root) in search_roots() {
+        scan_root(&root, &label, 3);
+    }
+
+    // Scan secondary drives on Windows
+    #[cfg(target_os = "windows")]
+    for (label, root) in secondary_drive_roots() {
+        scan_root(&root, &label, 2);
+    }
+
+    // Also scan top-level drive letters that might not be in secondary_drive_roots
+    #[cfg(target_os = "windows")]
+    {
+        for letter in b'C'..=b'Z' {
+            let ch = letter as char;
+            let root = PathBuf::from(format!("{}:\\", ch));
+            if root.is_dir() {
+                let label = format!("{}:", ch);
+                // Skip if already scanned via secondary_drive_roots or user folders
+                if seen.iter().any(|p| p.starts_with(&format!("{}:\\\", ch))) {
+                    continue;
+                }
+                scan_root(&root, &label, 1);
+            }
+        }
+    }
+
+    // Deduplicate and sort by relevance (name match first, then modified time)
+    results.sort_by(|a, b| {
+        let a_norm = normalize_match_name(&a.name);
+        let b_norm = normalize_match_name(&b.name);
+        let q_norm = normalize_match_name(&query_lower);
+        let a_score = if a_norm == q_norm || compact_match_name(&a.name) == compact_match_name(&query_lower) {
+            4
+        } else if a_norm.starts_with(&q_norm) || compact_match_name(&a.name).starts_with(&compact_match_name(&query_lower)) {
+            3
+        } else if a_norm.contains(&q_norm) || compact_match_name(&a.name).contains(&compact_match_name(&query_lower)) {
+            2
+        } else {
+            1
+        };
+        let b_score = if b_norm == q_norm || compact_match_name(&b.name) == compact_match_name(&query_lower) {
+            4
+        } else if b_norm.starts_with(&q_norm) || compact_match_name(&b.name).starts_with(&compact_match_name(&query_lower)) {
+            3
+        } else if b_norm.contains(&q_norm) || compact_match_name(&b.name).contains(&compact_match_name(&query_lower)) {
+            2
+        } else {
+            1
+        };
+        b_score.cmp(&a_score)
+            .then_with(|| b.modified_ms.cmp(&a.modified_ms))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    results.dedup_by(|a, b| a.path == b.path);
+
+    // Limit to top 20 results
+    Ok(results.into_iter().take(20).collect())
+}
+
+fn walk_find_dir_limited(
+    dir: &Path,
+    folder_label: &str,
+    depth: usize,
+    max_depth: usize,
+    query_lower: &str,
+    results: &mut Vec<LocalFileResult>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+
+        // Skip symlinks
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+
+        let Some(name_os) = path.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy().to_string();
+
+        if name.starts_with('.') {
+            continue;
+        }
+
+        // Check if this matches the query
+        let name_lower = name.to_lowercase();
+        let matches = if query_lower.is_empty() {
+            true
+        } else {
+            let norm = normalize_match_name(&name_lower);
+            let q_norm = normalize_match_name(query_lower);
+            norm == q_norm
+                || compact_match_name(&name_lower) == compact_match_name(query_lower)
+                || norm.starts_with(&q_norm)
+                || compact_match_name(&name_lower).starts_with(&compact_match_name(query_lower))
+                || norm.contains(&q_norm)
+                || compact_match_name(&name_lower).contains(&compact_match_name(query_lower))
+        };
+
+        if matches {
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+
+            let canonical_path = match path.to_string_lossy().to_string() {
+                p if seen.contains(&p) => return,
+                p => {
+                    seen.insert(p.clone());
+                    p
+                }
+            };
+
+            results.push(LocalFileResult {
+                name,
+                path: canonical_path,
+                folder: folder_label.to_string(),
+                ext,
+                size_bytes: if meta.is_dir() { 0 } else { meta.len() },
+                modified_ms,
+            });
+        }
+
+        // Recurse into directories
+        if meta.is_dir() && depth < max_depth && !should_skip_dir_name(&name) {
+            walk_find_dir_limited(&path, folder_label, depth + 1, max_depth, query_lower, results, seen);
+        }
+    }
+}
+
+// === NEW MODULE 8: Read Local File ===
+
+/// Reads text/code/markdown files (up to 6,000 chars) and returns the content.
+pub fn read_local_file(path: String) -> Result<String, String> {
+    let safe_path = validate_allowed_user_path(&path)?;
+    if !safe_path.is_file() {
+        return Err("File not found.".to_string());
+    }
+
+    let ext = safe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    // Allow reading text-based files
+    let allowed_ext = ["txt", "md", "markdown", "js", "ts", "jsx", "tsx", "html", "css", "json", "xml", "yaml", "yml", "py", "rs", "c", "cpp", "h", "java", "rb", "go", "rs", "sh", "bat", "ps1"];
+    if !allowed_ext.contains(&ext.as_str()) {
+        return Err(format!("Cannot read .{} files. Only text/code files are supported.", ext));
+    }
+
+    let bytes = fs::read(&safe_path).map_err(|e| format!("Could not read file: {}", e))?;
+    let max_chars = 6000;
+    let capped = if bytes.len() > max_chars * 4 {
+        &bytes[..max_chars * 4]
+    } else {
+        &bytes[..]
+    };
+
+    let text = String::from_utf8_lossy(capped).to_string();
+    let truncated = bytes.len() > max_chars * 4;
+
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            lines.push(collapsed);
+        }
+    }
+
+    let joined = lines.join("\n").trim().to_string();
+    let final_text = if joined.chars().count() > max_chars {
+        joined.chars().take(max_chars).collect::<String>()
+    } else {
+        joined
+    };
+
+    Ok(final_text)
+}
+
+// === NEW MODULE 9: Scaffold and Open VS Code (Coding Agent) ===
+
+/// Creates %USERPROFILE%\Desktop\PIXO_Projects\<project_name>, writes all generated
+/// starter files, and launches VS Code into the project folder.
+pub fn scaffold_and_open_vscode(project_name: String, files: Vec<(String, String)>) -> Result<String, String> {
+    let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
+    let desktop = home.join("Desktop");
+    let projects_dir = desktop.join("PIXO_Projects");
+    fs::create_dir_all(&projects_dir)
+        .map_err(|e| format!("Could not create PIXO_Projects folder: {}", e))?;
+
+    let safe_name = sanitize_project_name(&project_name);
+    let project_dir = projects_dir.join(&safe_name);
+    fs::create_dir_all(&project_dir)
+        .map_err(|e| format!("Could not create project folder: {}", e))?;
+
+    // Write all files
+    for (filename, content) in files {
+        let safe_filename = sanitize_filename(&filename);
+        if safe_filename.is_empty() {
+            continue;
+        }
+        let file_path = project_dir.join(&safe_filename);
+        if file_path.starts_with(&project_dir) {
+            fs::write(&file_path, content.as_bytes())
+                .map_err(|e| format!("Could not write {}: {}", safe_filename, e))?;
+        }
+    }
+
+    // Launch VS Code into the project folder
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", "code", &project_dir.to_string_lossy()])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .args(["-a", "Visual Studio Code", &project_dir.to_string_lossy()])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("code")
+            .arg(&project_dir.to_string_lossy())
+            .spawn();
+    }
+
+    Ok(project_dir.to_string_lossy().to_string())
+}
+
+fn sanitize_project_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "StarterProject".to_string();
+    }
+    let slug: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let replaced = slug.replace(' ', "_");
+    let cleaned: String = replaced
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let final_name = cleaned.trim_matches(|c| c == '-' || c == '_').to_string();
+    if final_name.is_empty() {
+        "StarterProject".to_string()
+    } else {
+        final_name.chars().take(60).collect()
+    }
+}
+
+fn sanitize_filename(filename: &str) -> String {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Remove path separators and parent dir references
+    let without_traversal: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | '..' as &char))
+        .collect();
+    let cleaned: String = without_traversal
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    cleaned
+}
+
+// === NEW MODULE 10: Read Active Screen (captures text from screen/foreground window) ===
+
+/// Captures text from the screen/foreground window without freezing the UI thread.
+/// Returns clear diagnostic text if unavailable.
+pub fn read_active_screen() -> Result<String, String> {
+    let screen_text = read_active_screen_text();
+    Ok(screen_text.text)
+}
+
+// === NEW MODULE 11: Coding Agent HTTP Listener (Phase 1) ===
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static AGENT_STATE: AtomicU64 = AtomicU64::new(0);
+static AGENT_SAY_TEXT: Mutex<Option<String>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatus {
+    pub ok: bool,
+    pub pet: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatePayload {
+    pub state: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSayPayload {
+    pub text: String,
+}
+
+const AGENT_STATE_IDLE: u64 = 0;
+const AGENT_STATE_THINKING: u64 = 1;
+const AGENT_STATE_RUNNING: u64 = 2;
+const AGENT_STATE_EDITING: u64 = 3;
+const AGENT_STATE_REVIEW: u64 = 4;
+const AGENT_STATE_FAILED: u64 = 5;
+const AGENT_STATE_SUCCESS: u64 = 6;
+
+fn agent_state_to_str(state: u64) -> &'static str {
+    match state {
+        AGENT_STATE_IDLE => "idle",
+        AGENT_STATE_THINKING => "thinking",
+        AGENT_STATE_RUNNING => "running",
+        AGENT_STATE_EDITING => "editing",
+        AGENT_STATE_REVIEW => "review",
+        AGENT_STATE_FAILED => "failed",
+        AGENT_STATE_SUCCESS => "success",
+        _ => "idle",
+    }
+}
+
+fn str_to_agent_state(s: &str) -> u64 {
+    match s.to_lowercase().as_str() {
+        "idle" => AGENT_STATE_IDLE,
+        "thinking" => AGENT_STATE_THINKING,
+        "running" => AGENT_STATE_RUNNING,
+        "editing" => AGENT_STATE_EDITING,
+        "review" => AGENT_STATE_REVIEW,
+        "failed" => AGENT_STATE_FAILED,
+        "success" => AGENT_STATE_SUCCESS,
+        _ => AGENT_STATE_IDLE,
+    }
+}
+
+/// Secret sanitizer: redacts paths, URLs, API keys, tokens, and code blocks.
+pub fn sanitize_speech(text: &str) -> String {
+    let mut result = text.to_string();
+    
+    // Redact Windows paths: C:\path, D:\path, etc.
+    let windows_path_re = regex::Regex::new(r"[A-Za-z]:\\[^\s]+").unwrap();
+    result = windows_path_re.replace_all(&result, "[path]").to_string();
+    
+    // Redact Unix paths: /Users/..., /home/..., /var/..., /etc/..., /tmp/...
+    let unix_path_re = regex::Regex::new(r"/(?:Users|home|var|etc|tmp)/[^\s]+").unwrap();
+    result = unix_path_re.replace_all(&result, "[path]").to_string();
+    
+    // Redact URLs: http://..., https://...
+    let url_re = regex::Regex::new(r"https?://[^\s]+").unwrap();
+    result = url_re.replace_all(&result, "[link]").to_string();
+    
+    // Redact API keys and tokens
+    // sk-... (OpenAI style)
+    let sk_key_re = regex::Regex::new(r"sk-[A-Za-z0-9_-]+").unwrap();
+    result = sk_key_re.replace_all(&result, "[redacted]").to_string();
+    
+    // AIza... (Google API keys)
+    let aiza_re = regex::Regex::new(r"AIza[A-Za-z0-9_-]+").unwrap();
+    result = aiza_re.replace_all(&result, "[redacted]").to_string();
+    
+    // ghp_... (GitHub PATs)
+    let ghp_re = regex::Regex::new(r"ghp_[A-Za-z0-9]+").unwrap();
+    result = ghp_re.replace_all(&result, "[redacted]").to_string();
+    
+    // Bearer tokens
+    let bearer_re = regex::Regex::new(r"Bearer\s+[^\s]+").unwrap();
+    result = bearer_re.replace_all(&result, "Bearer [redacted]").to_string();
+    
+    // .env assignments: KEY=secret_value
+    let env_re = regex::Regex::new(r"[A-Z_][A-Z0-9_]*=.*").unwrap();
+    result = env_re.replace_all(&result, "[redacted]").to_string();
+    
+    // Redact multiline code blocks: ```...```
+    let code_block_re = regex::Regex::new(r"```[\s\S]*?```").unwrap();
+    result = code_block_re.replace_all(&result, "[code snippet]").to_string();
+    
+    // Cap at 120 characters
+    if result.chars().count() > 120 {
+        result = result.chars().take(120).collect::<String>();
+    }
+    
+    result
+}
+
+#[tauri::command]
+pub fn get_agent_status() -> AgentStatus {
+    let state = AGENT_STATE.load(Ordering::SeqCst);
+    AgentStatus {
+        ok: true,
+        pet: "PIXO".to_string(),
+        state: agent_state_to_str(state).to_string(),
+    }
+}
+
+#[tauri::command]
+pub fn set_agent_state(payload: AgentStatePayload) -> Result<(), String> {
+    let state = str_to_agent_state(&payload.state);
+    AGENT_STATE.store(state, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_agent_say_text() -> String {
+    let guard = AGENT_SAY_TEXT.lock().unwrap_or_default();
+    guard.clone().unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn clear_agent_say_text() -> Result<(), String> {
+    let mut guard = AGENT_SAY_TEXT.lock().unwrap_or_default();
+    *guard = None;
+    Ok(())
+}
+
+/// Starts the coding-agent HTTP listener on 127.0.0.1:47621
+pub fn start_agent_listener(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:47621") {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Failed to bind agent listener: {}", e);
+                return;
+            }
+        };
+        
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _addr)) => {
+                    use std::io::{Read, Write};
+                    
+                    let mut buffer = [0u8; 8192];
+                    let n = match stream.read(&mut buffer) {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    
+                    if n == 0 {
+                        continue;
+                    }
+                    
+                    let request = String::from_utf8_lossy(&buffer[..n]);
+                    let lines: Vec<&str> = request.split("\r\n").collect();
+                    
+                    // Parse request line
+                    let method = lines.first().map(|l| {
+                        let parts: Vec<&str> = l.split_whitespace().collect();
+                        if parts.len() >= 1 { parts[0] } else { "GET" }
+                    }).unwrap_or("GET");
+                    
+                    let path = lines.first().map(|l| {
+                        let parts: Vec<&str> = l.split_whitespace().collect();
+                        if parts.len() >= 2 { parts[1] } else { "/" }
+                    }).unwrap_or("/\r").trim_end_matches('\r').to_string();
+                    
+                    // Parse headers
+                    let mut content_length = 0usize;
+                    let mut headers_end = 0;
+                    for (i, line) in lines.iter().enumerate().skip(1) {
+                        if line.is_empty() || line == "\r" {
+                            headers_end = i;
+                            break;
+                        }
+                        let lower = line.to_lowercase();
+                        if lower.starts_with("content-length:") {
+                            content_length = lower["content-length:".len()..].trim().parse().unwrap_or(0);
+                        }
+                    }
+                    
+                    // Get body
+                    let body_start = if headers_end > 0 { headers_end + 1 } else { 0 };
+                    let body = if body_start < lines.len() {
+                        lines[body_start..].join("\r\n")
+                    } else {
+                        String::new()
+                    };
+                    
+                    let (response_body, status_code, content_type) = match (method, path.as_str()) {
+                        ("GET", "/status") => {
+                            let state = AGENT_STATE.load(Ordering::SeqCst);
+                            let json = serde_json::json!({
+                                "ok": true,
+                                "pet": "PIXO",
+                                "state": agent_state_to_str(state)
+                            });
+                            (json.to_string(), 200, "application/json")
+                        },
+                        ("POST", "/react") => {
+                            if let Ok(payload) = serde_json::from_str::<AgentStatePayload>(&body) {
+                                let state = str_to_agent_state(&payload.state);
+                                AGENT_STATE.store(state, Ordering::SeqCst);
+                                
+                                // Emit event to frontend
+                                let state_str = agent_state_to_str(state);
+                                let source = payload.source.clone();
+                                let event_data = serde_json::json!({
+                                    "state": state_str,
+                                    "source": source
+                                });
+                                
+                                if let Some(app_handle) = app.try_clone() {
+                                    let _ = app_handle.emit("pixo://agent-state", event_data);
+                                }
+                                
+                                // Auto-reset to idle after 8 seconds
+                                std::thread::sleep(std::time::Duration::from_secs(8));
+                                AGENT_STATE.store(AGENT_STATE_IDLE, Ordering::SeqCst);
+                                
+                                let json = serde_json::json!({"ok": true});
+                                (json.to_string(), 200, "application/json")
+                            } else {
+                                let json = serde_json::json!({"error": "Invalid payload"});
+                                (json.to_string(), 400, "application/json")
+                            }
+                        },
+                        ("POST", "/say") => {
+                            if let Ok(payload) = serde_json::from_str::<AgentSayPayload>(&body) {
+                                let sanitized = sanitize_speech(&payload.text);
+                                
+                                // Store sanitized text
+                                {
+                                    let mut guard = AGENT_SAY_TEXT.lock().unwrap_or_default();
+                                    *guard = Some(sanitized.clone());
+                                }
+                                
+                                // Emit event to frontend
+                                let event_data = serde_json::json!({
+                                    "text": sanitized
+                                });
+                                
+                                if let Some(app_handle) = app.try_clone() {
+                                    let _ = app_handle.emit("pixo://agent-say", event_data);
+                                }
+                                
+                                let json = serde_json::json!({"ok": true, "text": sanitized});
+                                (json.to_string(), 200, "application/json")
+                            } else {
+                                let json = serde_json::json!({"error": "Invalid payload"});
+                                (json.to_string(), 400, "application/json")
+                            }
+                        },
+                        _ => {
+                            let json = serde_json::json!({"error": "Not found"});
+                            (json.to_string(), 404, "application/json")
+                        }
+                    };
+                    
+                    // CORS headers
+                    let cors_headers = "Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, OPTIONS
+Access-Control-Allow-Headers: Content-Type
+";
+                    
+                    let response = format!(
+                        "HTTP/1.1 {} OK
+{}
+Content-Type: {}
+Content-Length: {}
+
+{}",
+                        status_code,
+                        cors_headers,
+                        content_type,
+                        response_body.len(),
+                        response_body
+                    );
+                    
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                },
+                Err(_) => continue,
+            }
+        }
+    });
+}
+
+/// Captures text from the active screen/foreground window.
 pub fn read_active_screen_text() -> ActiveScreenText {
     let clip_raw = read_clipboard_plain();
     let (clip_norm, clip_trunc) = normalize_plain_text(&clip_raw, MAX_SCREEN_TEXT_CHARS);
@@ -1370,24 +2205,621 @@ pub struct WorkAreaMetrics {
     pub scale_factor: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+    #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CursorClientPos {
     pub x: f64,
     pub y: f64,
 }
 
-fn fit_window_to_work_area(window: &tauri::WebviewWindow) {
+/// Output for the generate_deliverable command
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableResult {
+    pub ok: bool,
+    pub kind: String,
+    pub path: String,
+    pub opened: bool,
+    pub message: String,
+}
+
+/// A scheduled routine task
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineTask {
+    pub id: String,
+    pub name: String,
+    pub schedule: String, // e.g. "every_day_9am", "every_2_hours", "every_week_monday"
+    pub prompt: String,
+    pub enabled: bool,
+    pub last_run: Option<String>,
+    pub last_result: Option<String>,
+}
+
+/// Response from running a routine
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineResult {
+    pub ok: bool,
+    pub task_id: String,
+    pub output: String,
+    pub triggered: bool,
+}
+
+/// Manage scheduled routine tasks (CRUD operations)
+#[tauri::command]
+pub fn manage_routine(action: String, task: Option<RoutineTask>) -> Result<Vec<RoutineTask>, String> {
+    let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
+    let routines_file = home.join(".pixo").join("routines.json");
+    
+    // Read existing tasks
+    let mut tasks: Vec<RoutineTask> = if routines_file.exists() {
+        fs::read_to_string(&routines_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    
+    match action.to_lowercase().as_str() {
+        "list" => {
+            Ok(tasks)
+        },
+        "add" => {
+            let new_task = task.ok_or_else(|| "Task required for add action".to_string())?;
+            // Generate ID if not present
+            let task_with_id = if new_task.id.is_empty() {
+                let id = format!("task_{}_{}", new_task.name.chars().take(20).collect::<String>(),
+                    chrono_timestamp());
+                RoutineTask { id, ..new_task }
+            } else {
+                new_task
+            };
+            tasks.push(task_with_id);
+            save_tasks(&routines_file, &tasks)?;
+            Ok(tasks)
+        },
+        "update" => {
+            let updated = task.ok_or_else(|| "Task required for update action".to_string())?;
+            let idx = tasks.iter().position(|t| t.id == updated.id);
+            if let Some(i) = idx {
+                tasks[i] = updated;
+                save_tasks(&routines_file, &tasks)?;
+            }
+            Ok(tasks)
+        },
+        "remove" => {
+            let id = task.map(|t| t.id).unwrap_or_default();
+            tasks.retain(|t| t.id != id);
+            save_tasks(&routines_file, &tasks)?;
+            Ok(tasks)
+        },
+        "toggle" => {
+            let id = task.map(|t| t.id).unwrap_or_default();
+            if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                task.enabled = !task.enabled;
+                save_tasks(&routines_file, &tasks)?;
+            }
+            Ok(tasks)
+        },
+        _ => Err(format!("Unknown action: {}. Supported: list, add, update, remove, toggle", action)),
+    }
+}
+
+/// Run a specific routine task (returns the prompt to be sent to /ai/route)
+#[tauri::command]
+pub fn run_routine_task(task_id: String) -> Result<RoutineResult, String> {
+    let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
+    let routines_file = home.join(".pixo").join("routines.json");
+    
+    let tasks: Vec<RoutineTask> = if routines_file.exists() {
+        fs::read_to_string(&routines_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    
+    let task = tasks.iter().find(|t| t.id == task_id).ok_or_else(|| "Task not found".to_string())?;
+    
+    // Return the prompt and update last_run
+    let now = chrono_now();
+    let mut updated_tasks = tasks;
+    if let Some(t) = updated_tasks.iter_mut().find(|t| t.id == task_id) {
+        t.last_run = Some(now.clone());
+        save_tasks(&routines_file, &updated_tasks)?;
+    }
+    
+    Ok(RoutineResult {
+        ok: true,
+        task_id: task.id.clone(),
+        output: task.prompt.clone(),
+        triggered: true,
+    })
+}
+
+/// Get tasks that should be triggered now (called by the 30-second checker)
+#[tauri::command]
+pub fn check_scheduled_tasks() -> Result<Vec<RoutineTask>, String> {
+    let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
+    let routines_file = home.join(".pixo").join("routines.json");
+    
+    let tasks: Vec<RoutineTask> = if routines_file.exists() {
+        fs::read_to_string(&routines_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    
+    let now = chrono_now();
+    let current_hour = extract_hour_from_time(&now);
+    let current_minute = extract_minute_from_time(&now);
+    let current_day = extract_day_from_time(&now);
+    
+    let mut triggered: Vec<RoutineTask> = Vec::new();
+    
+    for task in &tasks {
+        if !task.enabled {
+            continue;
+        }
+        
+        let should_trigger = match task.schedule.to_lowercase().as_str() {
+            "every_day_9am" => current_hour == 9 && current_minute == 0,
+            "every_day_noon" => current_hour == 12 && current_minute == 0,
+            "every_day_6pm" => current_hour == 18 && current_minute == 0,
+            "every_2_hours" => current_minute == 0 && (current_hour % 2 == 0),
+            "every_hour" => current_minute == 0,
+            "every_30_minutes" => current_minute == 0 || current_minute == 30,
+            // Weekly schedules
+            s if s.starts_with("every_week") => {
+                let day = extract_weekday_from_schedule(s);
+                day == current_day
+            }
+            // Custom cron-like: "HH:MM" format
+            s if s.contains(':') => {
+                let parts: Vec<&str> = s.split(':').collect();
+                if parts.len() == 2 {
+                    let h: i32 = parts[0].parse().unwrap_or(-1);
+                    let m: i32 = parts[1].parse().unwrap_or(-1);
+                    current_hour == h && current_minute == m
+                } else {
+                    false
+                }
+            }
+            // Plain interval in minutes
+            s if s.starts_with("every_") && s.ends_with("min") => {
+                let mins: i32 = s.trim_start_matches("every_").trim_end_matches("min").parse().unwrap_or(30);
+                current_minute % mins == 0
+            }
+            _ => false,
+        };
+        
+        if should_trigger {
+            triggered.push(task.clone());
+        }
+    }
+    
+    Ok(triggered)
+}
+
+fn save_tasks(path: &std::path::Path, tasks: &[RoutineTask]) -> Result<(), String> {
+    fs::create_dir_all(path.parent().unwrap_or(path))
+        .map_err(|e| format!("Could not create directory: {}", e))?;
+    fs::write(path, serde_json::to_string_pretty(tasks).unwrap_or_default())
+        .map_err(|e| format!("Could not save tasks: {}", e))?;
+    Ok(())
+}
+
+fn chrono_timestamp() -> u64 {
+    use std::time::SystemTime;
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn chrono_now() -> String {
+    use std::time::SystemTime;
+    let duration = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = duration.as_secs();
+    
+    // Days since epoch
+    let days = total_secs / 86400;
+    let remaining = total_secs % 86400;
+    let hours = remaining / 3600;
+    let minutes = (remaining % 3600) / 60;
+    
+    // Day of week (0=Sunday, 1=Monday, ...)
+    // Jan 1, 1970 was Thursday (4)
+    let day_of_week = ((days + 4) % 7) as i32;
+    
+    format!("{:02}:{:02}:{:02}|{:02}|{}", 
+        hours, minutes, (remaining % 60), day_of_week, days)
+}
+
+fn extract_hour_from_time(time_str: &str) -> i32 {
+    time_str.split('|').next().and_then(|t| t.split(':').next()).and_then(|h| h.parse().ok()).unwrap_or(0)
+}
+
+fn extract_minute_from_time(time_str: &str) -> i32 {
+    time_str.split('|').next().and_then(|t| {
+        let parts: Vec<&str> = t.split(':').collect();
+        if parts.len() >= 2 { Some(parts[1]) } else { None }
+    }).and_then(|m| m.parse().ok()).unwrap_or(0)
+}
+
+fn extract_day_from_time(time_str: &str) -> i32 {
+    let parts: Vec<&str> = time_str.split('|').collect();
+    if parts.len() >= 2 {
+        parts[1].parse().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn extract_weekday_from_schedule(schedule: &str) -> i32 {
+    // e.g. "every_week_monday" -> 1, "every_week_sunday" -> 0
+    let day = schedule.trim_start_matches("every_week_");
+    match day.to_lowercase().as_str() {
+        "sunday" => 0,
+        "monday" => 1,
+        "tuesday" => 2,
+        "wednesday" => 3,
+        "thursday" => 4,
+        "friday" => 5,
+        "saturday" => 6,
+        _ => -1,
+    }
+}
+
+/// Generates a deliverable file (csv, slides, doc, md) and opens it.
+/// Saves to %USERPROFILE%\Desktop\PIXO_Outputs\
+#[tauri::command]
+pub fn generate_deliverable(kind: String, filename: String, content: String) -> Result<DeliverableResult, String> {
+    let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
+    let desktop = home.join("Desktop");
+    let outputs_dir = desktop.join("PIXO_Outputs");
+    fs::create_dir_all(&outputs_dir)
+        .map_err(|e| format!("Could not create PIXO_Outputs folder: {}", e))?;
+    
+    let safe_kind = kind.to_lowercase();
+    let safe_filename = filename.trim();
+    if safe_filename.is_empty() {
+        return Err("Filename cannot be empty.".to_string());
+    }
+    
+    // Sanitize filename
+    let safe_name: String = safe_filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    
+    let (file_path, message) = match safe_kind.as_str() {
+        "csv" => {
+            // Add .csv extension if not present
+            let final_name = if safe_name.to_lowercase().ends_with(".csv") {
+                safe_name.clone()
+            } else {
+                format!("{}.csv", safe_name)
+            };
+            let path = outputs_dir.join(&final_name);
+            fs::write(&path, content.as_bytes())
+                .map_err(|e| format!("Could not write CSV: {}", e))?;
+            (path, format!("CSV saved to {}", path.display()))
+        },
+        "slides" | "presentation" | "deck" => {
+            // Generate standalone HTML presentation
+            let html_content = generate_slides_html(&content);
+            let final_name = if safe_name.to_lowercase().ends_with(".html") {
+                safe_name.clone()
+            } else {
+                format!("{}.html", safe_name)
+            };
+            let path = outputs_dir.join(&final_name);
+            fs::write(&path, html_content.as_bytes())
+                .map_err(|e| format!("Could not write HTML: {}", e))?;
+            (path, format!("Presentation saved to {}", path.display()))
+        },
+        "doc" | "md" | "markdown" => {
+            let final_name = if safe_name.to_lowercase().ends_with(".md") {
+                safe_name.clone()
+            } else {
+                format!("{}.md", safe_name)
+            };
+            let path = outputs_dir.join(&final_name);
+            fs::write(&path, content.as_bytes())
+                .map_err(|e| format!("Could not write document: {}", e))?;
+            (path, format!("Document saved to {}", path.display()))
+        },
+        _ => return Err(format!("Unknown deliverable kind: {}. Supported: csv, slides, doc, md", kind)),
+    };
+    
+    // Open the file
+    let opened = open_local_path(file_path.to_string_lossy().to_string()).is_ok();
+    
+    Ok(DeliverableResult {
+        ok: true,
+        kind: safe_kind,
+        path: file_path.to_string_lossy().to_string(),
+        opened,
+        message,
+    })
+}
+
+/// Generates a standalone HTML presentation from structured content
+fn generate_slides_html(content: &str) -> String {
+    // Parse content into slides (separated by --- or ## headings)
+    let slides: Vec<&str> = content
+        .split("---")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    
+    let slide_count = slides.len().max(1);
+    let theme = generate_slide_theme();
+    
+    let slides_html = slides
+        .iter()
+        .enumerate()
+        .map(|(i, slide)| {
+            let slide_num = i + 1;
+            // Parse markdown-like headings
+            let title = slide
+                .lines()
+                .find(|line| line.starts_with("#"))
+                .map(|line| line.trim_start_matches('#').trim())
+                .unwrap_or_else(|| {
+                    slide
+                        .lines()
+                        .next()
+                        .map(|l| l.trim())
+                        .unwrap_or("Slide")
+                });
+            let body = slide
+                .lines()
+                .filter(|line| !line.starts_with("#"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            
+            format!(
+                r#"<div class="slide">
+  <div class="slide-number">{} / {}</div>
+  <h2 class="slide-title">{}</h2>
+  <div class="slide-body">
+    {}
+  </div>
+</div>"#,
+                slide_num, slide_count, title, body
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{}</title>
+  <style>
+    :root {{
+      --bg: #1a1a2e;
+      --text: #eee;
+      --accent: #e94560;
+      --slide-bg: #16213e;
+    }}
+    .light {{
+      --bg: #f5f5f5;
+      --text: #333;
+      --accent: #e94560;
+      --slide-bg: #fff;
+    }}
+    * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      overflow: hidden;
+      height: 100vh;
+    }}
+    .container {{
+      position: relative;
+      width: 100%;
+      height: 100%;
+    }}
+    .slide {{
+      position: absolute;
+      top: 0; left: 0;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 60px 80px;
+      background: var(--slide-bg);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.3s;
+      transform: scale(0.95);
+    }}
+    .slide.active {{
+      opacity: 1;
+      pointer-events: all;
+      transform: scale(1);
+    }}
+    .slide-number {{
+      position: absolute;
+      top: 20px; right: 30px;
+      font-size: 14px;
+      opacity: 0.6;
+    }}
+    .slide-title {{
+      font-size: 48px;
+      margin-bottom: 30px;
+      text-align: center;
+      text-shadow: 0 2px 10px rgba(0,0,0,0.3);
+    }}
+    .slide-body {{
+      font-size: 22px;
+      line-height: 1.6;
+      text-align: center;
+      max-width: 800px;
+      white-space: pre-wrap;
+    }}
+    .nav {{
+      position: absolute;
+      bottom: 30px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 20px;
+      z-index: 100;
+    }}
+    .nav button {{
+      padding: 12px 30px;
+      border: none;
+      border-radius: 8px;
+      background: var(--accent);
+      color: white;
+      font-size: 16px;
+      cursor: pointer;
+      transition: transform 0.1s;
+    }}
+    .nav button:hover {{ transform: scale(1.05); }}
+    .dots {{
+      position: absolute;
+      bottom: 30px;
+      right: 30px;
+      display: flex;
+      gap: 8px;
+    }}
+    .dot {{
+      width: 12px; height: 12px;
+      border-radius: 50%;
+      background: var(--text);
+      opacity: 0.3;
+      cursor: pointer;
+    }}
+    .dot.active {{ opacity: 1; background: var(--accent); }}
+    .theme-toggle {{
+      position: absolute;
+      top: 20px; left: 30px;
+      padding: 8px 16px;
+      border: 1px solid var(--text);
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      cursor: pointer;
+      font-size: 14px;
+    }}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <button class="theme-toggle" onclick="toggleTheme()">Toggle Theme</button>
+    {}
+    <div class="nav">
+      <button onclick="prevSlide()">← Prev</button>
+      <button onclick="nextSlide()">Next →</button>
+    </div>
+    <div class="dots" id="dots"></div>
+  </div>
+  <script>
+    let currentSlide = 0;
+    const slides = document.querySelectorAll('.slide');
+    const dotsContainer = document.getElementById('dots');
+    
+    // Create navigation dots
+    slides.forEach((_, i) => {{
+      const dot = document.createElement('div');
+      dot.className = 'dot' + (i === 0 ? ' active' : '');
+      dot.onclick = () => goToSlide(i);
+      dotsContainer.appendChild(dot);
+    }});
+    
+    function updateDots() {{
+      dotsContainer.querySelectorAll('.dot').forEach((dot, i) => {{
+        dot.className = 'dot' + (i === currentSlide ? ' active' : '');
+      }});
+    }}
+    
+    function goToSlide(n) {{
+      slides[currentSlide].classList.remove('active');
+      currentSlide = (n + slides.length) % slides.length;
+      slides[currentSlide].classList.add('active');
+      updateDots();
+    }}
+    
+    function nextSlide() {{ goToSlide(currentSlide + 1); }}
+    function prevSlide() {{ goToSlide(currentSlide - 1); }}
+    
+    function toggleTheme() {{
+      document.body.classList.toggle('light');
+    }}
+    
+    document.addEventListener('keydown', (e) => {{
+      if (e.key === 'ArrowRight' || e.key === ' ') nextSlide();
+      if (e.key === 'ArrowLeft') prevSlide();
+      if (e.key === 'd' || e.key === 'D') toggleTheme();
+    }});
+    
+    // Touch support
+    let touchStartX = 0;
+    document.addEventListener('touchstart', (e) => {{ touchStartX = e.touches[0].clientX; }});
+    document.addEventListener('touchend', (e) => {{
+      const diff = touchStartX - e.changedTouches[0].clientX;
+      if (Math.abs(diff) > 50) {{ diff > 0 ? nextSlide() : prevSlide(); }}
+    }});
+  </script>
+</body>
+</html>"#,
+        theme.title, slides_html
+    )
+}
+
+fn generate_slide_theme() -> SlideTheme {
+    SlideTheme {
+        title: "PIXO Presentation".to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SlideTheme {
+    title: String,
+}
+
+fn fit_window_to_work_area(window: &tauri::WebviewWindow, width: f64, height: f64) {
     if let Ok(Some(monitor)) = window.primary_monitor() {
         let scale = monitor.scale_factor();
         let area = monitor.work_area();
+        let work_area_bottom = area.position.y as f64 + area.size.height as f64;
+        let margin = 8.0; // 8px margin above taskbar
+        
+        // Calculate y so bottom edge stays within work area
+        let max_y = work_area_bottom - height - margin;
+        let y = (area.position.y as f64 / scale).min(max_y / scale);
+        
         let _ = window.set_position(tauri::LogicalPosition::new(
             area.position.x as f64 / scale,
-            area.position.y as f64 / scale,
+            y,
         ));
         let _ = window.set_size(tauri::LogicalSize::new(
-            area.size.width as f64 / scale,
-            area.size.height as f64 / scale,
+            width,
+            height,
         ));
     }
 }
@@ -1538,6 +2970,36 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub fn write_to_notepad(filename: Option<String>, content: String) -> Result<String, String> {
+        super::write_to_notepad(filename, content)
+    }
+
+    #[tauri::command]
+    pub fn open_url_or_app(target: String) -> Result<String, String> {
+        super::open_url_or_app(target)
+    }
+
+    #[tauri::command]
+    pub fn find_local_files(query: String) -> Result<Vec<super::LocalFileResult>, String> {
+        super::find_local_files(query)
+    }
+
+    #[tauri::command]
+    pub fn read_local_file(path: String) -> Result<String, String> {
+        super::read_local_file(path)
+    }
+
+    #[tauri::command]
+    pub fn scaffold_and_open_vscode(project_name: String, files: Vec<(String, String)>) -> Result<String, String> {
+        super::scaffold_and_open_vscode(project_name, files)
+    }
+
+    #[tauri::command]
+    pub fn read_active_screen() -> Result<String, String> {
+        super::read_active_screen()
+    }
+
+    #[tauri::command]
     pub fn toggle_keep_awake(enabled: bool) -> Result<bool, String> {
         super::toggle_keep_awake(enabled)
     }
@@ -1550,6 +3012,220 @@ pub mod commands {
     #[tauri::command]
     pub fn check_call_active() -> super::CallStatus {
         super::check_call_active()
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct AgentHooksStatus {
+        pub listener_active: bool,
+        pub claude_code_installed: bool,
+        pub cursor_installed: bool,
+        pub opencode_installed: bool,
+        pub gemini_cli_installed: bool,
+        pub hook_script_path: String,
+    }
+
+    #[tauri::command]
+    pub fn check_agent_hooks() -> AgentHooksStatus {
+        let home = user_home_dir().unwrap_or_else(|| PathBuf::from(".".into()));
+        let pixo_dir = home.join(".pixo");
+        let hook_script_path = pixo_dir.join("pixo-hook.js").to_string_lossy().to_string();
+        
+        let listener_active = true;
+        let claude_dir = home.join(".claude");
+        let claude_settings = claude_dir.join("settings.json");
+        let claude_code_installed = claude_settings.exists();
+        
+        let cursor_installed = pixo_dir.join("cursor-hook.txt").exists();
+        let opencode_installed = pixo_dir.join("opencode-hook.txt").exists();
+        let gemini_cli_installed = pixo_dir.join("gemini-cli-hook.txt").exists();
+        
+        AgentHooksStatus {
+            listener_active,
+            claude_code_installed,
+            cursor_installed,
+            opencode_installed,
+            gemini_cli_installed,
+            hook_script_path,
+        }
+    }
+
+    #[tauri::command]
+    pub fn install_agent_hooks(agent: String) -> Result<String, String> {
+        let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
+        let pixo_dir = home.join(".pixo");
+        fs::create_dir_all(&pixo_dir).map_err(|e| format!("Could not create .pixo directory: {}", e))?;
+        
+        let agent_lower = agent.to_lowercase();
+        
+        match agent_lower.as_str() {
+            "claude-code" => {
+                let claude_dir = home.join(".claude");
+                fs::create_dir_all(&claude_dir).map_err(|e| format!("Could not create .claude directory: {}", e))?;
+                let settings_path = claude_dir.join("settings.json");
+                
+                let existing: Option<serde_json::Value> = if settings_path.exists() {
+                    fs::read_to_string(&settings_path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                } else {
+                    None
+                };
+                
+                let mut settings = existing.unwrap_or(serde_json::json!({
+                    "hooks": {}
+                }));
+                
+                let hooks = settings
+                    .as_object()
+                    .and_then(|obj| obj.get("hooks").and_then(|h| h.as_object()))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                
+                let pixo_hooks = serde_json::json!({
+                    "UserPromptSubmit": {
+                        "command": "curl",
+                        "args": ["-s", "-X", "POST", "http://127.0.0.1:47621/react", "-H", "Content-Type: application/json", "-d", "{\"state\": \"running\", \"source\": \"claude-code\"}"]
+                    },
+                    "PreToolUse": {
+                        "command": "curl",
+                        "args": ["-s", "-X", "POST", "http://127.0.0.1:47621/react", "-H", "Content-Type: application/json", "-d", "{\"state\": \"editing\", \"source\": \"claude-code\"}"]
+                    },
+                    "Stop": {
+                        "command": "curl",
+                        "args": ["-s", "-X", "POST", "http://127.0.0.1:47621/react", "-H", "Content-Type: application/json", "-d", "{\"state\": \"success\", \"source\": \"claude-code\"}"]
+                    },
+                    "StopFailure": {
+                        "command": "curl",
+                        "args": ["-s", "-X", "POST", "http://127.0.0.1:47621/react", "-H", "Content-Type: application/json", "-d", "{\"state\": \"failed\", \"source\": \"claude-code\"}"]
+                    }
+                });
+                
+                let merged_hooks = serde_json::Map::new();
+                for (key, value) in hooks {
+                    merged_hooks.insert(key, value);
+                }
+                for (key, value) in pixo_hooks.as_object().unwrap() {
+                    merged_hooks.insert(key.clone(), value.clone());
+                }
+                
+                settings["hooks"] = serde_json::Value::Object(merged_hooks);
+                
+                fs::write(&settings_path, serde_json::to_string_pretty(&settings).unwrap_or_default())
+                    .map_err(|e| format!("Could not write Claude settings: {}", e))?;
+                
+                Ok(format!("Claude Code hooks installed in {}", settings_path.display()))
+            },
+            "cursor" | "opencode" | "gemini-cli" => {
+                let hook_script = pixo_dir.join("pixo-hook.js");
+                
+                let script_content = r#"#!/usr/bin/env node
+const hooks = {
+  pixo_react: (state, source) => {
+    fetch('http://127.0.0.1:47621/react', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state, source })
+    }).catch(e => console.error('PIXO hook error:', e));
+  },
+  pixo_say: (text) => {
+    fetch('http://127.0.0.1:47621/say', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    }).catch(e => console.error('PIXO hook error:', e));
+  }
+};
+
+const input = process.stdin;
+input.setEncoding('utf8');
+let buffer = '';
+input.on('data', chunk => {
+  buffer += chunk;
+  const lines = buffer.split('\n');
+  buffer = lines.pop() || '';
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    try {
+      const msg = JSON.parse(line);
+      if (msg.method === 'pixo_react') {
+        hooks.pixo_react(msg.params?.state || 'running', msg.params?.source || 'unknown');
+        process.stdout.write(JSON.stringify({ result: 'ok' }) + '\n');
+      } else if (msg.method === 'pixo_say') {
+        hooks.pixo_say(msg.params?.text || '');
+        process.stdout.write(JSON.stringify({ result: 'ok' }) + '\n');
+      }
+    } catch (e) {
+      process.stderr.write('PIXO parse error: ' + e.message + '\n');
+    }
+  }
+});
+process.stdout.write(JSON.stringify({ status: 'ready', port: 47621 }) + '\n');
+"#;
+                
+                fs::write(&hook_script, script_content)
+                    .map_err(|e| format!("Could not write hook script: {}", e))?;
+                
+                let marker = pixo_dir.join(format!("{}-hook.txt", agent_lower));
+                fs::write(&marker, "installed")
+                    .map_err(|e| format!("Could not write marker: {}", e))?;
+                
+                Ok(format!(
+                    "{} hook configured. Connect via: node {}",
+                    agent, hook_script.display()
+                ))
+            },
+            _ => Err(format!("Unknown agent: {}. Supported: claude-code, cursor, opencode, gemini-cli", agent))
+        }
+    }
+
+    #[tauri::command]
+    pub fn expand_window(window: tauri::WebviewWindow) -> Result<(), String> {
+        let _ = window.set_size(tauri::LogicalSize::new(420.0, 540.0));
+        // Shift Y up by 390px so it expands upward from the pet
+        if let Ok(Some(monitor)) = window.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let area = monitor.work_area();
+            let work_area_bottom = area.position.y as f64 + area.size.height as f64;
+            let margin = 8.0;
+            
+            // Get current position
+            if let Ok(pos) = window.outer_position() {
+                let new_y = (pos.y - 390.0).max(area.position.y as f64 / scale);
+                let _ = window.set_position(tauri::LogicalPosition::new(
+                    pos.x,
+                    new_y,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn collapse_window(window: tauri::WebviewWindow) -> Result<(), String> {
+        let _ = window.set_size(tauri::LogicalSize::new(130.0, 150.0));
+        fit_window_to_work_area(&window, 130.0, 150.0);
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn generate_deliverable(kind: String, filename: String, content: String) -> Result<super::DeliverableResult, String> {
+        super::generate_deliverable(kind, filename, content)
+    }
+
+    #[tauri::command]
+    pub fn manage_routine(action: String, task: Option<super::RoutineTask>) -> Result<Vec<super::RoutineTask>, String> {
+        super::manage_routine(action, task)
+    }
+
+    #[tauri::command]
+    pub fn run_routine_task(task_id: String) -> Result<super::RoutineResult, String> {
+        super::run_routine_task(task_id)
+    }
+
+    #[tauri::command]
+    pub fn check_scheduled_tasks() -> Result<Vec<super::RoutineTask>, String> {
+        super::check_scheduled_tasks()
     }
 }
 
@@ -1573,8 +3249,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
+                        .plugin(
+                    tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         if let Some(win) = app.get_webview_window("main") {
@@ -1589,11 +3265,22 @@ pub fn run() {
         )
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
-                fit_window_to_work_area(&win);
+                // Start at collapsed size (130x150) positioned in work area
+                fit_window_to_work_area(&win, 130.0, 150.0);
                 let _ = win.set_ignore_cursor_events(true);
+                
+                // Listen for focus changes to collapse when clicking outside
+                let win_clone = win.clone();
+                win.on_focus_changed(|{ payload: focused }| {
+                    if !focused {
+                        let _ = win_clone.set_size(tauri::LogicalSize::new(130.0, 150.0));
+                        // Reposition to keep pet anchored
+                        fit_window_to_work_area(&win_clone, 130.0, 150.0);
+                    }
+                });
             }
 
-            let _ = app.global_shortcut().register("CommandOrControl+Shift+P");
+            let _ = app.global_shortcut().register("Alt+Space").unwrap_or_else(|_| app.global_shortcut().register("Ctrl+Alt+P").unwrap_or_else(|_| ()));
 
             let toggle_hud_item =
                 MenuItem::with_id(app, "toggle_hud", "Toggle Pet HUD", true, None::<&str>)?;
@@ -1656,6 +3343,9 @@ pub fn run() {
             tray_builder.build(app)?;
 
             start_os_superpowers(app.handle().clone());
+            
+            // Start coding-agent HTTP listener
+            start_agent_listener(app.handle().clone());
 
             Ok(())
         })
@@ -1679,11 +3369,29 @@ pub fn run() {
             commands::get_default_projects_dir,
             commands::open_in_vscode,
             commands::stream_write_file,
-            commands::read_active_screen_text,
             commands::open_text_in_editor,
+            commands::read_active_screen_text,
+            commands::write_to_notepad,
+            commands::open_url_or_app,
+            commands::find_local_files,
+            commands::read_local_file,
+            commands::scaffold_and_open_vscode,
+            commands::read_active_screen,
             commands::toggle_keep_awake,
+            commands::expand_window,
+            commands::collapse_window,
             commands::compress_image,
             commands::check_call_active,
+            commands::check_agent_hooks,
+            commands::install_agent_hooks,
+            commands::get_agent_status,
+            commands::set_agent_state,
+            commands::get_agent_say_text,
+            commands::clear_agent_say_text,
+            commands::generate_deliverable,
+            commands::manage_routine,
+            commands::run_routine_task,
+            commands::check_scheduled_tasks,
             vitals_engine::get_system_vitals,
             eyedropper::pick_screen_color,
             content_search::search_file_contents
