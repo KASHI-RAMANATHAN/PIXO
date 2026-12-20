@@ -5,6 +5,7 @@ import { PET_TYPES, VIBE_OPTIONS } from '../state/petConfig';
 import { FREE_DAILY_TOKEN_LIMIT, formatTokens } from '../state/usageStore';
 import { PIXEL_PROPS, XP_INTERVAL_MS } from '../state/xpStore';
 import { isSafeHttpUrl } from '../desktop/tauriBridge';
+import { runAiRoute } from '../utils/aiClient';
 import { normalizeTag } from '../desktop/pocketStash';
 import { CLIPBOARD_SAMPLES } from '../desktop/clipboardWatcher';
 import { PixelPropIcon } from './DeskProps';
@@ -60,6 +61,7 @@ export function CommandPill({
   manualNote,
   onChangeManualNote,
   onAddManualStash,
+  onLogStash,
   onRemoveStash,
   onOpenSafeUrl,
   onSummarizeStash,
@@ -123,7 +125,6 @@ export function CommandPill({
   const [routineName, setRoutineName] = useState('');
   const [routineSchedule, setRoutineSchedule] = useState('every_day_9am');
   const [routinePrompt, setRoutinePrompt] = useState('');
-  const [routineCheckInterval, setRoutineCheckInterval] = useState(null);
   const [licenseInput, setLicenseInput] = useState('');
   const [licenseBusy, setLicenseBusy] = useState(false);
   const [licenseMsg, setLicenseMsg] = useState({ kind: '', text: '' });
@@ -222,10 +223,7 @@ export function CommandPill({
       setRoutineName('');
       setRoutinePrompt('');
       // Add to stash as a log entry
-      onAddManualStash?.({
-        id: `routine_${Date.now()}`,
-        value: `${routineName.trim()} routine saved: ${routineSchedule}`,
-      });
+      onLogStash?.(`${routineName.trim()} routine saved: ${routineSchedule}`);
     } catch (err) {
       console.error('Failed to save routine:', err);
     }
@@ -258,72 +256,37 @@ export function CommandPill({
   const runRoutineNow = async (id) => {
     try {
       const result = await window.__TAURI_INTERNALS__.invoke('run_routine_task', { task_id: id });
-      if (result?.ok && result?.output) {
-        // Add to stash as a log entry
-        onAddManualStash?.({
-          id: `routine_run_${Date.now()}`,
-          value: `🚀 Routine executed: ${result.output.substring(0, 200)}...`,
+      if (!result?.ok || !result?.output) return;
+      // Route through the shared proxy resolver (resolveProxyUrl inside runAiRoute).
+      let reply = String(result.output);
+      try {
+        const route = await runAiRoute({
+          prompt: String(result.output),
+          context: '',
+          petName: petConfig.petName,
+          vibe: petConfig.vibe,
         });
-        // Trigger pet speech bubble with the result
-        if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
-          await window.__TAURI_INTERNALS__.invoke('set_agent_state', {
-            state: 'running',
-            source: 'routine',
-          });
-        }
+        reply = String(route?.reply || result.output);
+      } catch (routeErr) {
+        reply = `Routine queued, but AI routing failed: ${routeErr instanceof Error ? routeErr.message : 'unknown error'}`;
+      }
+      onLogStash?.(`🚀 Routine executed: ${reply.slice(0, 400)}`);
+      if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+        await window.__TAURI_INTERNALS__.invoke('set_agent_state', {
+          state: 'success',
+          source: 'routine',
+        });
       }
     } catch (err) {
       console.error('Failed to run routine:', err);
+      onLogStash?.(`🚀 Routine failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
-  // Start the 30-second interval checker for scheduled tasks
+  // Load routines once; scheduling now lives in the Rust background thread
+  // (emits `pixo://routine-due` to the app root, so routines fire even when this pill is closed).
   useEffect(() => {
     loadRoutines();
-    
-    // Check for scheduled tasks every 30 seconds
-    const interval = setInterval(async () => {
-      try {
-        const triggered = await window.__TAURI_INTERNALS__.invoke('check_scheduled_tasks');
-        if (Array.isArray(triggered) && triggered.length > 0) {
-          for (const task of triggered) {
-            // Run each triggered task
-            await window.__TAURI_INTERNALS__.invoke('run_routine_task', { task_id: task.id });
-            
-            // Send to /ai/route for processing
-            const response = await fetch('/ai/route', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ prompt: task.prompt }),
-            });
-            const data = await response.json();
-            
-            // Add to stash
-            onAddManualStash?.({
-              id: `scheduled_${Date.now()}_${task.id}`,
-              value: `⏰ Scheduled: ${task.name}\n${data.text || data.reply || 'Completed'}`,
-            });
-            
-            // Show pet speech bubble
-            if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
-              const sanitizedText = (data.text || data.reply || 'Task completed').substring(0, 100);
-              await window.__TAURI_INTERNALS__.invoke('set_agent_state', {
-                state: 'success',
-                source: 'scheduled',
-              });
-            }
-          }
-        }
-      } catch (err) {
-        console.error('Routine check failed:', err);
-      }
-    }, 30000);
-    
-    setRoutineCheckInterval(interval);
-    
-    return () => {
-      if (interval) clearInterval(interval);
-    };
   }, []);
 
   return (

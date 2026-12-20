@@ -646,6 +646,9 @@ export function subscribeTrayEvents(handlers = {}) {
   bind('tray:open-hud', handlers.onOpenHud);
   bind('tray:toggle-pause', handlers.onPause);
   bind('tray:open-settings', handlers.onSettings);
+  if (handlers.onRoutineDue) {
+    bind('pixo://routine-due', (event) => handlers.onRoutineDue(event?.payload ?? event));
+  }
   bind('window:focus-changed', focusChangedBind);
 
   return () => {

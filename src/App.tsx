@@ -72,6 +72,7 @@ import {
   loadTokenUsageState,
   loadUsageState,
   recordTokens,
+  revalidateProLicense,
   saveByokState,
 } from './state/usageStore';
 import { inspectClipboard } from './desktop/clipboardWatcher';
@@ -94,6 +95,7 @@ import {
   openInVscode,
   openPathViaOpener,
   openTextInEditor,
+  openUrlOrApp,
   panicClean,
   pollActiveApp,
   readActiveScreenText,
@@ -102,6 +104,7 @@ import {
   revealPathViaOpener,
   runSafeMacro,
   sanitizeNoteFilename,
+  scaffoldAndOpenVSCode,
   searchUserFiles,
   setClickThrough,
   streamWriteFile,
@@ -1636,6 +1639,18 @@ export default function App() {
     soundSynth.playClick();
   }, []);
 
+  // Revalidate Pro entitlement in the background (renews 7-day offline grace when online).
+  useEffect(() => {
+    if (!isTauri || typeof navigator === 'undefined' || !navigator.onLine) return;
+    let active = true;
+    void revalidateProLicense().then((next) => {
+      if (active && next) setProState(next as ProState);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleSaveByok = useCallback((apiKey: string, provider?: 'gemini' | 'openrouter' | 'groq') => {
     const saved = saveByokState(apiKey, provider) as ByokState;
     setByokState(saved);
@@ -2320,25 +2335,16 @@ export default function App() {
           });
           flashSuccess('default', { message: 'Pro mode toggled OFF.' }, { badge: '0 TOKENS • LOCAL', ms: 3000 });
         } else {
-          const res = await handleActivateLicense('KASHI-CREATOR-2026');
-          if (res?.ok) {
-            setResult({
-              kind: 'info',
-              badge: '0 TOKENS • LOCAL',
-              headline: 'Pro mode ON',
-              bullets: ['Creator Master Key accepted. All Pro tools unlocked.'],
-              fixSnippet: '',
-            });
-            flashSuccess('default', { message: 'Pro mode toggled ON.' }, { badge: '0 TOKENS • LOCAL', ms: 3000 });
-          } else {
-            setResult({
-              kind: 'error',
-              badge: '0 TOKENS • LOCAL',
-              headline: 'Creator toggle failed',
-              bullets: [res?.error || 'Could not activate Pro mode.'],
-              fixSnippet: '',
-            });
-          }
+          setActiveTab('settings');
+          setPillOpen(true);
+          setResult({
+            kind: 'info',
+            badge: '0 TOKENS • LOCAL',
+            headline: 'Activate Pro in Settings',
+            bullets: ['Enter your Dodo Payments license key in Settings to unlock Pro. Creator/test bypass keys were removed.'],
+            fixSnippet: '',
+          });
+          flashSuccess('default', { message: 'Enter your Pro license key in Settings.' }, { badge: '0 TOKENS • LOCAL', ms: 3000 });
         }
         return;
       }
@@ -2716,6 +2722,49 @@ export default function App() {
     say('stash_added', { tag: normalizeTag(next[0]) });
   };
 
+  const appendStashValue = useCallback((value: string) => {
+    const trimmed = String(value || '').trim();
+    if (!trimmed) return;
+    setStash((current) => addToStash(current, trimmed) as StashItem[]);
+  }, []);
+
+  const handleRoutineDue = useCallback(
+    async (payload: { tasks?: Array<{ id?: string; name?: string; prompt?: string }> } | Array<{ id?: string; name?: string; prompt?: string }>) => {
+      const tasks = Array.isArray(payload) ? payload : Array.isArray(payload?.tasks) ? payload.tasks : [];
+      for (const task of tasks) {
+        const name = String(task?.name || 'Routine');
+        const prompt = String(task?.prompt || '').trim();
+        if (!prompt) continue;
+        try {
+          const route = await runAiRoute({
+            prompt,
+            context: '',
+            petName: petConfig.petName,
+            vibe: petConfig.vibe,
+          });
+          const reply = String(route?.reply || 'Routine completed.').trim() || 'Routine completed.';
+          appendStashValue(`⏰ ${name}\n${reply}`.slice(0, 1200));
+          flashSuccess('default', { message: reply.slice(0, 100) }, { badge: 'ROUTINE', ms: 5000 });
+        } catch (err: any) {
+          const msg = err instanceof Error && err.message ? err.message : 'Routine failed.';
+          appendStashValue(`⏰ ${name} failed: ${msg}`.slice(0, 1200));
+          say('error', { message: msg }, { badge: 'ROUTINE' });
+        }
+      }
+    },
+    [petConfig.petName, petConfig.vibe, appendStashValue, flashSuccess, say]
+  );
+
+  useEffect(() => {
+    if (!isTauri) return;
+    const unsub = subscribeTrayEvents({
+      onRoutineDue: (payload: any) => {
+        void handleRoutineDue(payload);
+      },
+    });
+    return unsub;
+  }, [handleRoutineDue]);
+
   const handleSummarizeStash = async () => {
     if (stash.length === 0) return;
     await callPetAi({
@@ -2851,6 +2900,7 @@ export default function App() {
           manualNote={manualNote}
           onChangeManualNote={setManualNote}
           onAddManualStash={handleAddManualStash}
+          onLogStash={appendStashValue}
           onRemoveStash={(id: string) => setStash(removeFromStash(stash, id) as StashItem[])}
           onOpenSafeUrl={(url: string) => void openViaOpener(url)}
           onSummarizeStash={() => void handleSummarizeStash()}

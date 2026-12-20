@@ -1601,6 +1601,7 @@ use std::sync::atomic::AtomicU64;
 
 static AGENT_STATE: AtomicU64 = AtomicU64::new(0);
 static AGENT_SAY_TEXT: Mutex<Option<String>> = Mutex::new(None);
+static ROUTINES_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2249,6 +2250,7 @@ pub struct RoutineResult {
 
 /// Manage scheduled routine tasks (CRUD operations)
 pub fn manage_routine(action: String, task: Option<RoutineTask>) -> Result<Vec<RoutineTask>, String> {
+    let _guard = ROUTINES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
     let routines_file = home.join(".pixo").join("routines.json");
     
@@ -2309,6 +2311,7 @@ pub fn manage_routine(action: String, task: Option<RoutineTask>) -> Result<Vec<R
 
 /// Run a specific routine task (returns the prompt to be sent to /ai/route)
 pub fn run_routine_task(task_id: String) -> Result<RoutineResult, String> {
+    let _guard = ROUTINES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
     let routines_file = home.join(".pixo").join("routines.json");
     
@@ -2339,12 +2342,99 @@ pub fn run_routine_task(task_id: String) -> Result<RoutineResult, String> {
     })
 }
 
-/// Get tasks that should be triggered now (called by the 30-second checker)
+fn schedule_slot_key(schedule: &str, clock: &LocalClock) -> Option<String> {
+    let s = schedule.trim().to_lowercase();
+    match s.as_str() {
+        "every_day_9am" => {
+            if clock.hour == 9 { Some(format!("daily@{}@09:00", clock.day_key)) } else { None }
+        }
+        "every_day_noon" => {
+            if clock.hour == 12 { Some(format!("daily@{}@12:00", clock.day_key)) } else { None }
+        }
+        "every_day_6pm" => {
+            if clock.hour == 18 { Some(format!("daily@{}@18:00", clock.day_key)) } else { None }
+        }
+        "every_2_hours" => {
+            if clock.hour % 2 == 0 {
+                Some(format!("2h@{}@{:02}", clock.day_key, clock.hour))
+            } else {
+                None
+            }
+        }
+        "every_hour" => Some(format!("1h@{}@{:02}", clock.day_key, clock.hour)),
+        "every_30_minutes" => {
+            let bucket = if clock.minute < 30 { 0 } else { 30 };
+            Some(format!("30m@{}@{:02}:{:02}", clock.day_key, clock.hour, bucket))
+        }
+        _ if s.starts_with("every_week_") => {
+            let day = extract_weekday_from_schedule(&s);
+            if day >= 0 && day == clock.weekday {
+                Some(format!("weekly@{}@{}", clock.day_key, day))
+            } else {
+                None
+            }
+        }
+        _ if s.contains(':') => {
+            let parts: Vec<&str> = s.split(':').collect();
+            if parts.len() == 2 {
+                let h: i32 = parts[0].trim().parse().ok()?;
+                let m: i32 = parts[1].trim().parse().ok()?;
+                if h < 0 || h > 23 || m < 0 || m > 59 { return None; }
+                // Fire once when we are at/past the minute within the same local day.
+                // (minute-level granularity; checker runs every 30s so this hits.)
+                if clock.hour == h && clock.minute == m {
+                    return Some(format!("hm@{}@{:02}:{:02}", clock.day_key, h, m));
+                }
+                // Misfire-once: if we're later in the same day and haven't fired this slot, allow catch-up.
+                if clock.hour > h || (clock.hour == h && clock.minute > m) {
+                    return Some(format!("hm@{}@{:02}:{:02}", clock.day_key, h, m));
+                }
+            }
+            None
+        }
+        _ if s.starts_with("every_") && s.ends_with("min") => {
+            let mins: i32 = s.trim_start_matches("every_").trim_end_matches("min").trim().parse().ok()?;
+            if mins <= 0 { return None; }
+            let mins_in_day = clock.hour * 60 + clock.minute;
+            let bucket = (mins_in_day / mins) * mins;
+            Some(format!("{}min@{}@{}", mins, clock.day_key, bucket))
+        }
+        _ => None,
+    }
+}
+
+fn routine_is_due(task: &RoutineTask, clock: &LocalClock) -> Option<String> {
+    if !task.enabled {
+        return None;
+    }
+    let slot = schedule_slot_key(&task.schedule, clock)?;
+    if task.last_run.as_deref() == Some(slot.as_str()) {
+        return None;
+    }
+    Some(slot)
+}
+
+/// Atomically compute due routines, stamp last_run with the slot key, persist, and return due tasks.
+/// Misfire policy: fire once when a missed slot is first observed.
+fn collect_due_routines(tasks: &mut [RoutineTask], clock: &LocalClock) -> Vec<RoutineTask> {
+    let mut due: Vec<RoutineTask> = Vec::new();
+    for task in tasks.iter_mut() {
+        if let Some(slot) = routine_is_due(task, clock) {
+            task.last_run = Some(slot);
+            task.last_result = Some(format!("due@{}:{:02}", clock.hour, clock.minute));
+            due.push(task.clone());
+        }
+    }
+    due
+}
+
+/// Get tasks that should be triggered now (called by the 30-second checker / background thread)
 pub fn check_scheduled_tasks() -> Result<Vec<RoutineTask>, String> {
+    let _guard = ROUTINES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
     let routines_file = home.join(".pixo").join("routines.json");
-    
-    let tasks: Vec<RoutineTask> = if routines_file.exists() {
+
+    let mut tasks: Vec<RoutineTask> = if routines_file.exists() {
         fs::read_to_string(&routines_file)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -2352,56 +2442,13 @@ pub fn check_scheduled_tasks() -> Result<Vec<RoutineTask>, String> {
     } else {
         Vec::new()
     };
-    
-    let now = chrono_now();
-    let current_hour = extract_hour_from_time(&now);
-    let current_minute = extract_minute_from_time(&now);
-    let current_day = extract_day_from_time(&now);
-    
-    let mut triggered: Vec<RoutineTask> = Vec::new();
-    
-    for task in &tasks {
-        if !task.enabled {
-            continue;
-        }
-        
-        let should_trigger = match task.schedule.to_lowercase().as_str() {
-            "every_day_9am" => current_hour == 9 && current_minute == 0,
-            "every_day_noon" => current_hour == 12 && current_minute == 0,
-            "every_day_6pm" => current_hour == 18 && current_minute == 0,
-            "every_2_hours" => current_minute == 0 && (current_hour % 2 == 0),
-            "every_hour" => current_minute == 0,
-            "every_30_minutes" => current_minute == 0 || current_minute == 30,
-            // Weekly schedules
-            s if s.starts_with("every_week") => {
-                let day = extract_weekday_from_schedule(s);
-                day == current_day
-            }
-            // Custom cron-like: "HH:MM" format
-            s if s.contains(':') => {
-                let parts: Vec<&str> = s.split(':').collect();
-                if parts.len() == 2 {
-                    let h: i32 = parts[0].parse().unwrap_or(-1);
-                    let m: i32 = parts[1].parse().unwrap_or(-1);
-                    current_hour == h && current_minute == m
-                } else {
-                    false
-                }
-            }
-            // Plain interval in minutes
-            s if s.starts_with("every_") && s.ends_with("min") => {
-                let mins: i32 = s.trim_start_matches("every_").trim_end_matches("min").parse().unwrap_or(30);
-                current_minute % mins == 0
-            }
-            _ => false,
-        };
-        
-        if should_trigger {
-            triggered.push(task.clone());
-        }
+
+    let clock = local_clock_now();
+    let due = collect_due_routines(&mut tasks, &clock);
+    if !due.is_empty() {
+        save_tasks(&routines_file, &tasks)?;
     }
-    
-    Ok(triggered)
+    Ok(due)
 }
 
 fn save_tasks(path: &std::path::Path, tasks: &[RoutineTask]) -> Result<(), String> {
@@ -2420,25 +2467,84 @@ fn chrono_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalClock {
+    hour: i32,    // 0-23 local
+    minute: i32,  // 0-59 local
+    weekday: i32, // 0=Sunday..6=Saturday local
+    day_key: i64, // local days since epoch for interval tracking
+}
+
+fn local_clock_now() -> LocalClock {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct SYSTEMTIME {
+            wYear: u16,
+            wMonth: u16,
+            wDayOfWeek: u16,
+            wDay: u16,
+            wHour: u16,
+            wMinute: u16,
+            wSecond: u16,
+            wMilliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+        }
+        unsafe {
+            let mut st: SYSTEMTIME = std::mem::zeroed();
+            GetLocalTime(&mut st as *mut SYSTEMTIME);
+            // Days since Unix epoch for the local date (civil days, no DST ambiguity for day_key).
+            let day_key = days_from_civil(st.wYear as i32, st.wMonth as i32, st.wDay as i32);
+            return LocalClock {
+                hour: st.wHour as i32,
+                minute: st.wMinute as i32,
+                weekday: st.wDayOfWeek as i32,
+                day_key,
+            };
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Portable fallback: UTC. (Windows is the primary target; this keeps non-win builds compiling.)
+        use std::time::SystemTime;
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        LocalClock {
+            hour: (rem / 3600) as i32,
+            minute: ((rem % 3600) / 60) as i32,
+            weekday: ((days + 4).rem_euclid(7)) as i32,
+            day_key: days,
+        }
+    }
+}
+
+// Howard Hinnant civil_from_days inverse (public domain) for local day_key.
+fn days_from_civil(y: i32, m: i32, d: i32) -> i64 {
+    let y = (y - if m <= 2 { 1 } else { 0 }) as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let d = d as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
 fn chrono_now() -> String {
-    use std::time::SystemTime;
-    let duration = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let total_secs = duration.as_secs();
-    
-    // Days since epoch
-    let days = total_secs / 86400;
-    let remaining = total_secs % 86400;
-    let hours = remaining / 3600;
-    let minutes = (remaining % 3600) / 60;
-    
-    // Day of week (0=Sunday, 1=Monday, ...)
-    // Jan 1, 1970 was Thursday (4)
-    let day_of_week = ((days + 4) % 7) as i32;
-    
-    format!("{:02}:{:02}:{:02}|{:02}|{}", 
-        hours, minutes, (remaining % 60), day_of_week, days)
+    let clock = local_clock_now();
+    let total_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let sec = (total_secs % 60) as i32;
+    format!("{:02}:{:02}:{:02}|{:02}|{}", clock.hour, clock.minute, sec, clock.weekday, clock.day_key)
 }
 
 fn extract_hour_from_time(time_str: &str) -> i32 {
@@ -2461,6 +2567,26 @@ fn extract_day_from_time(time_str: &str) -> i32 {
     }
 }
 
+pub fn start_routine_scheduler(app: tauri::AppHandle) {
+    use tauri::Emitter;
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            match check_scheduled_tasks() {
+                Ok(due) if !due.is_empty() => {
+                    // Emit to the whole app; frontend listens for "pixo://routine-due".
+                    // Payload is the list of due RoutineTask items (includes prompt).
+                    let _ = app.emit("pixo://routine-due", &due);
+                }
+                Ok(_) => {}
+                Err(_e) => {
+                    // Silent: next tick will retry.
+                }
+            }
+        }
+    });
+}
+
 fn extract_weekday_from_schedule(schedule: &str) -> i32 {
     // e.g. "every_week_monday" -> 1, "every_week_sunday" -> 0
     let day = schedule.trim_start_matches("every_week_");
@@ -2476,6 +2602,66 @@ fn extract_weekday_from_schedule(schedule: &str) -> i32 {
     }
 }
 
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn csv_guard_cell(cell: &str) -> String {
+    let trimmed = cell.trim_start();
+    // Guard formula injection in spreadsheet apps (=, +, -, @, tab, CR).
+    if matches!(trimmed.chars().next(), Some('=') | Some('+') | Some('-') | Some('@') | Some('\t') | Some('\r')) {
+        format!("'{}", cell)
+    } else {
+        cell.to_string()
+    }
+}
+
+fn csv_guard_content(content: &str) -> String {
+    content
+        .lines()
+        .map(|line| {
+            // Simple CSV split (no quoted-comma parser here); good enough for our generated CSVs.
+            line.split(',')
+                .map(csv_guard_cell)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn unique_output_path(dir: &Path, base_name: &str, ext: &str) -> PathBuf {
+    let safe_base = base_name.trim().trim_end_matches('.').trim();
+    let safe_base = if safe_base.is_empty() { "pixo_output" } else { safe_base };
+    let candidate = dir.join(format!("{}.{}", safe_base, ext));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 2..1000 {
+        let p = dir.join(format!("{}-{}.{}", safe_base, n, ext));
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{}-{}.{}", safe_base, chrono_timestamp(), ext))
+}
+
+fn split_stem_ext(name: &str, default_ext: &str) -> (String, String) {
+    let lower = name.to_lowercase();
+    let suffix = format!(".{}", default_ext);
+    if lower.ends_with(&suffix) {
+        let stem = name[..name.len().saturating_sub(suffix.len())].to_string();
+        (stem, default_ext.to_string())
+    } else {
+        (name.to_string(), default_ext.to_string())
+    }
+}
+
 /// Generates a deliverable file (csv, slides, doc, md) and opens it.
 /// Saves to %USERPROFILE%\Desktop\PIXO_Outputs\
 pub fn generate_deliverable(kind: String, filename: String, content: String) -> Result<DeliverableResult, String> {
@@ -2484,14 +2670,14 @@ pub fn generate_deliverable(kind: String, filename: String, content: String) -> 
     let outputs_dir = desktop.join("PIXO_Outputs");
     fs::create_dir_all(&outputs_dir)
         .map_err(|e| format!("Could not create PIXO_Outputs folder: {}", e))?;
-    
+
     let safe_kind = kind.to_lowercase();
     let safe_filename = filename.trim();
     if safe_filename.is_empty() {
         return Err("Filename cannot be empty.".to_string());
     }
-    
-    // Sanitize filename
+
+    // Sanitize filename (strip path chars) then enforce collision-safe suffix.
     let safe_name: String = safe_filename
         .chars()
         .map(|c| {
@@ -2502,50 +2688,39 @@ pub fn generate_deliverable(kind: String, filename: String, content: String) -> 
             }
         })
         .collect();
-    
+    let safe_name = safe_name.trim().trim_start_matches('.').to_string();
+    let safe_name = if safe_name.is_empty() { "pixo_output".to_string() } else { safe_name };
+
     let (file_path, message) = match safe_kind.as_str() {
         "csv" => {
-            // Add .csv extension if not present
-            let final_name = if safe_name.to_lowercase().ends_with(".csv") {
-                safe_name.clone()
-            } else {
-                format!("{}.csv", safe_name)
-            };
-            let path = outputs_dir.join(&final_name);
-            fs::write(&path, content.as_bytes())
+            let (stem, ext) = split_stem_ext(&safe_name, "csv");
+            let path = unique_output_path(&outputs_dir, &stem, &ext);
+            let guarded = csv_guard_content(&content);
+            fs::write(&path, guarded.as_bytes())
                 .map_err(|e| format!("Could not write CSV: {}", e))?;
             (path.clone(), format!("CSV saved to {}", path.display()))
-        },
+        }
         "slides" | "presentation" | "deck" => {
-            // Generate standalone HTML presentation
             let html_content = generate_slides_html(&content);
-            let final_name = if safe_name.to_lowercase().ends_with(".html") {
-                safe_name.clone()
-            } else {
-                format!("{}.html", safe_name)
-            };
-            let path = outputs_dir.join(&final_name);
+            let (stem, ext) = split_stem_ext(&safe_name, "html");
+            let path = unique_output_path(&outputs_dir, &stem, &ext);
             fs::write(&path, html_content.as_bytes())
                 .map_err(|e| format!("Could not write HTML: {}", e))?;
             (path.clone(), format!("Presentation saved to {}", path.display()))
-        },
+        }
         "doc" | "md" | "markdown" => {
-            let final_name = if safe_name.to_lowercase().ends_with(".md") {
-                safe_name.clone()
-            } else {
-                format!("{}.md", safe_name)
-            };
-            let path = outputs_dir.join(&final_name);
+            let (stem, ext) = split_stem_ext(&safe_name, "md");
+            let path = unique_output_path(&outputs_dir, &stem, &ext);
             fs::write(&path, content.as_bytes())
                 .map_err(|e| format!("Could not write document: {}", e))?;
             (path.clone(), format!("Document saved to {}", path.display()))
-        },
+        }
         _ => return Err(format!("Unknown deliverable kind: {}. Supported: csv, slides, doc, md", kind)),
     };
-    
+
     // Open the file
     let opened = open_local_path(file_path.to_string_lossy().to_string()).is_ok();
-    
+
     Ok(DeliverableResult {
         ok: true,
         kind: safe_kind,
@@ -2558,13 +2733,18 @@ pub fn generate_deliverable(kind: String, filename: String, content: String) -> 
 /// Generates a standalone HTML presentation from structured content
 fn generate_slides_html(content: &str) -> String {
     // Parse content into slides (separated by --- or ## headings)
-    let slides: Vec<&str> = content
+    let mut slides: Vec<String> = content
         .split("---")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
         .collect();
-    
-    let slide_count = slides.len().max(1);
+    if slides.is_empty() {
+        let fallback = content.trim();
+        slides.push(if fallback.is_empty() { "# Slide\n(No content)".to_string() } else { fallback.to_string() });
+    }
+
+    let slide_count = slides.len();
     let theme = generate_slide_theme();
     
     let slides_html = slides
@@ -2589,21 +2769,23 @@ fn generate_slides_html(content: &str) -> String {
                 .filter(|line| !line.starts_with("#"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            
+            let safe_title = html_escape(title);
+            let safe_body = html_escape(&body);
+
+            let active = if i == 0 { " active" } else { "" };
             format!(
-                r#"<div class="slide">
+                r#"<div class="slide{}">
   <div class="slide-number">{} / {}</div>
   <h2 class="slide-title">{}</h2>
-  <div class="slide-body">
-    {}
-  </div>
+  <div class="slide-body">{}</div>
 </div>"#,
-                slide_num, slide_count, title, body
+                active, slide_num, slide_count, safe_title, safe_body
             )
         })
         .collect::<Vec<_>>()
         .join("\n");
     
+    let safe_doc_title = html_escape(&theme.title);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -2784,13 +2966,117 @@ fn generate_slides_html(content: &str) -> String {
   </script>
 </body>
 </html>"#,
-        theme.title, slides_html
+        safe_doc_title, slides_html
     )
 }
 
 fn generate_slide_theme() -> SlideTheme {
     SlideTheme {
         title: "PIXO Presentation".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod routine_tests {
+    use super::*;
+
+    fn task(id: &str, schedule: &str, last_run: Option<&str>) -> RoutineTask {
+        RoutineTask {
+            id: id.to_string(),
+            name: id.to_string(),
+            schedule: schedule.to_string(),
+            prompt: "do it".to_string(),
+            enabled: true,
+            last_run: last_run.map(|s| s.to_string()),
+            last_result: None,
+        }
+    }
+
+    fn clock(hour: i32, minute: i32, weekday: i32, day_key: i64) -> LocalClock {
+        LocalClock { hour, minute, weekday, day_key }
+    }
+
+    #[test]
+    fn daily_9am_fires_once_per_local_day() {
+        let c = clock(9, 5, 1, 20000);
+        let slot = schedule_slot_key("every_day_9am", &c).unwrap();
+        assert_eq!(slot, "daily@20000@09:00");
+        let mut tasks = vec![task("t1", "every_day_9am", None)];
+        let due = collect_due_routines(&mut tasks, &c);
+        assert_eq!(due.len(), 1);
+        assert_eq!(tasks[0].last_run.as_deref(), Some("daily@20000@09:00"));
+        // same day, later minute => no duplicate
+        let due2 = collect_due_routines(&mut tasks, &clock(9, 30, 1, 20000));
+        assert!(due2.is_empty());
+        // next day => fires again
+        let due3 = collect_due_routines(&mut tasks, &clock(9, 0, 2, 20001));
+        assert_eq!(due3.len(), 1);
+    }
+
+    #[test]
+    fn every_2_hours_fires_on_even_hours_only() {
+        let mut tasks = vec![task("t", "every_2_hours", None)];
+        assert!(collect_due_routines(&mut tasks, &clock(9, 0, 1, 100)).is_empty());
+        let due = collect_due_routines(&mut tasks, &clock(10, 0, 1, 100));
+        assert_eq!(due.len(), 1);
+        assert!(collect_due_routines(&mut tasks, &clock(10, 30, 1, 100)).is_empty());
+    }
+
+    #[test]
+    fn every_hour_fires_once_per_hour_slot() {
+        let mut tasks = vec![task("t", "every_hour", None)];
+        assert_eq!(collect_due_routines(&mut tasks, &clock(14, 0, 1, 100)).len(), 1);
+        assert!(collect_due_routines(&mut tasks, &clock(14, 45, 1, 100)).is_empty());
+        assert_eq!(collect_due_routines(&mut tasks, &clock(15, 0, 1, 100)).len(), 1);
+    }
+
+    #[test]
+    fn every_30_minutes_buckets() {
+        let mut tasks = vec![task("t", "every_30_minutes", None)];
+        assert_eq!(collect_due_routines(&mut tasks, &clock(10, 5, 1, 100)).len(), 1);
+        assert!(collect_due_routines(&mut tasks, &clock(10, 20, 1, 100)).is_empty());
+        assert_eq!(collect_due_routines(&mut tasks, &clock(10, 30, 1, 100)).len(), 1);
+    }
+
+    #[test]
+    fn weekly_schedule_respects_local_weekday() {
+        let mut tasks = vec![task("t", "every_week_monday", None)];
+        // Sunday
+        assert!(collect_due_routines(&mut tasks, &clock(9, 0, 0, 100)).is_empty());
+        // Monday
+        assert_eq!(collect_due_routines(&mut tasks, &clock(9, 0, 1, 100)).len(), 1);
+        // same Monday, no duplicate
+        assert!(collect_due_routines(&mut tasks, &clock(12, 0, 1, 100)).is_empty());
+    }
+
+    #[test]
+    fn hhmm_schedule_fires_and_misfire_once() {
+        let mut tasks = vec![task("t", "16:30", None)];
+        // before time
+        assert!(collect_due_routines(&mut tasks, &clock(16, 0, 1, 100)).is_empty());
+        // missed exact minute (app was closed) -> misfire once when seen later same day
+        let due = collect_due_routines(&mut tasks, &clock(16, 45, 1, 100));
+        assert_eq!(due.len(), 1);
+        // same day after fire => no duplicate
+        assert!(collect_due_routines(&mut tasks, &clock(17, 0, 1, 100)).is_empty());
+        // next day => fires
+        assert_eq!(collect_due_routines(&mut tasks, &clock(16, 30, 1, 101)).len(), 1);
+    }
+
+    #[test]
+    fn every_n_min_schedule_buckets() {
+        let mut tasks = vec![task("t", "every_15min", None)];
+        assert_eq!(collect_due_routines(&mut tasks, &clock(10, 7, 1, 100)).len(), 1); // bucket 0
+        assert!(collect_due_routines(&mut tasks, &clock(10, 14, 1, 100)).is_empty());
+        assert_eq!(collect_due_routines(&mut tasks, &clock(10, 15, 1, 100)).len(), 1); // bucket 15
+    }
+
+    #[test]
+    fn disabled_task_never_fires() {
+        let mut t = task("t", "every_hour", None);
+        t.enabled = false;
+        let mut tasks = vec![t];
+        assert!(collect_due_routines(&mut tasks, &clock(10, 0, 1, 100)).is_empty());
     }
 }
 
@@ -3369,9 +3655,12 @@ pub fn run() {
             tray_builder.build(app)?;
 
             start_os_superpowers(app.handle().clone());
-            
+
             // Start coding-agent HTTP listener
             start_agent_listener(app.handle().clone());
+
+            // Start local routine scheduler (fires even when HUD is closed)
+            start_routine_scheduler(app.handle().clone());
 
             Ok(())
         })
