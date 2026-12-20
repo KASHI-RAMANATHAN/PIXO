@@ -413,9 +413,28 @@ export const MAX_CONTEXT_CHARS = 3500;
 
 /**
  * Cap any text (file, screen, web) to MAX_CONTEXT_CHARS for AI input.
+ * Prepends a compact memory prompt when available (Phase 2 local memory injection).
  */
-export function capContextForAi(text) {
+export async function capContextForAi(text, query = '') {
   if (!text) return '';
-  if (text.length <= MAX_CONTEXT_CHARS) return text;
-  return text.slice(0, MAX_CONTEXT_CHARS) + '... [truncated]';
+  let capped = text.length <= MAX_CONTEXT_CHARS ? text : text.slice(0, MAX_CONTEXT_CHARS) + '... [truncated]';
+
+  // Inject relevant memory BEFORE any cloud call (zero cloud dependency)
+  if (query && query.trim()) {
+    try {
+      const { injectMemoryPrompt } = await import('../state/memoryStore');
+      const prompt = await injectMemoryPrompt(query);
+      if (prompt && prompt.length > 0) {
+        // Prepend memory prompt; cap total to MAX_CONTEXT_CHARS
+        const withMemory = `--- RELEVANT MEMORY ---\r\n${prompt}\r\n--- END MEMORY ---\r\n\r\n${capped}`;
+        return withMemory.length <= MAX_CONTEXT_CHARS
+          ? withMemory
+          : withMemory.slice(0, MAX_CONTEXT_CHARS) + '... [truncated]';
+      }
+    } catch {
+      // Memory injection is optional — fall back to no memory
+    }
+  }
+
+  return capped;
 }

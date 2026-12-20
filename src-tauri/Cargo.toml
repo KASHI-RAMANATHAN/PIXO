@@ -1,42 +1,33 @@
 [package]
 name = "pixo"
 version = "0.1.0"
-description = "Lightweight transparent desktop pet with Pocket Stash, active-app vibe mirroring, and zero-token OS superpowers."
-authors = ["DeskPet Contributors"]
+description = "PIXO — local memory and desktop overlay"
 edition = "2021"
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri = "2"
 tauri-plugin-opener = "2"
-tauri-plugin-shell = "2"
-tauri-plugin-updater = "2"
-tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-updater = "2"
+rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_with = "3"
+indexmap = "2"
+once_cell = { version = "1", features = ["race"] }
+parking_lot = "0.12"
 regex = "1"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
-sysinfo = "0.33"
-notify = "7"
-xcap = "0.3"
 walkdir = "2"
-rayon = "1.10"
+rayon = "1"
+rand = "0.8"
+times = "0.3"
+encode_csv = { version = "0.0.8", optional = true }
+xcap = { version = "1", optional = true }
+dirs = "6"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
-  "Win32_Foundation",
-  "Win32_UI_WindowsAndMessaging",
-  "Win32_System_Threading",
-  "Win32_System_Power",
-] }
+[features]
+default = ["xcap"]
+xcap = ["dep:xcap"]
 
-# Size-optimized release profile (<10 MB target bundle)
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = "z"
-panic = "abort"
-strip = true
+[lib]
+path = "src/lib.rs"

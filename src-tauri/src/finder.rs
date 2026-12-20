@@ -11,6 +11,8 @@ const ROOT_TIMEOUT_MS: u64 = 2500;
 const CACHE_TTL_SECS: u64 = 300;
 const CACHE_MAX_QUERIES: usize = 128;
 
+mod memory;
+
 static SEARCH_CANCELLED: AtomicBool = AtomicBool::new(false);
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
@@ -204,6 +206,10 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn memory_db_path() -> Option<PathBuf> {
+    home_dir().map(|d| d.join(".pixo").join("memory").join("memory.db"))
+}
+
 fn load_cache() -> CacheFile {
     let Some(path) = cache_path() else {
         return CacheFile::default();
@@ -264,6 +270,102 @@ pub fn cache_store(key: &str, paths: &[String]) {
         },
     );
     save_cache(&file);
+}
+
+/// Returns mock user file results for preview/browser mode.
+/// In the desktop build this would walk the filesystem.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchUserFile {
+    pub name: String,
+    pub path: String,
+    pub folder: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+pub fn search_user_files(query: &str) -> Vec<SearchUserFile> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    // Same preview corpus as the frontend tauriBridge.js
+    let preview_files = [
+        ("Q4_Budget_Summary.pdf", "~/Documents/Finance/Q4_Budget_Summary.pdf", "Documents", "pdf", 482304u64),
+        ("resume_2026_final.pdf", "~/Documents/Career/resume_2026_final.pdf", "Documents", "pdf", 214016u64),
+        ("deskpet_roadmap.md", "~/Desktop/deskpet_roadmap.md", "Desktop", "md", 18432u64),
+        ("hackathon_pitch_deck.pptx", "~/Desktop/hackathon_pitch_deck.pptx", "Desktop", "pptx", 3420160u64),
+        ("lofi_mix_cover.png", "~/Downloads/lofi_mix_cover.png", "Downloads", "png", 1249280u64),
+        ("cat_sprite_sheet.png", "~/Downloads/sprites/cat_sprite_sheet.png", "Downloads", "png", 65536u64),
+        ("invoice_template.xlsx", "~/Downloads/invoice_template.xlsx", "Downloads", "xlsx", 94208u64),
+        ("project_proposal.pdf", "~/Documents/project_proposal.pdf", "Documents", "pdf", 612352u64),
+        ("api_notes.txt", "~/Desktop/notes/api_notes.txt", "Desktop", "txt", 8192u64),
+        ("sprint_retro.docx", "~/Documents/Work/sprint_retro.docx", "Documents", "docx", 151552u64),
+        ("tax_receipts_2026.zip", "~/Downloads/tax_receipts_2026.zip", "Downloads", "zip", 4194304u64),
+        ("screenshot_2026-12-18.png", "~/Desktop/screenshot_2026-12-18.png", "Desktop", "png", 892928u64),
+        ("study_guide_os.md", "~/Documents/School/study_guide_os.md", "Documents", "md", 43008u64),
+        ("design_tokens.json", "~/Downloads/design_tokens.json", "Downloads", "json", 12288u64),
+    ];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut results: Vec<SearchUserFile> = preview_files
+        .into_iter()
+        .map(|(name, path, folder, ext, size)| {
+            let stem = name.rsplit('.').next().unwrap_or(&name).to_lowercase();
+            let score = if name.to_lowercase() == q {
+                4
+            } else if name.to_lowercase().starts_with(&q) || stem == q || stem.starts_with(&q) {
+                3
+            } else if name.to_lowercase().contains(&q) {
+                2
+            } else {
+                0
+            };
+            (name, path, folder, ext, size, score)
+        })
+        .filter(|r| r.5 > 0)
+        .map(|(name, path, folder, ext, size, _score)| SearchUserFile {
+            name,
+            path,
+            folder,
+            ext,
+            size_bytes: size,
+            modified_ms: now - (size % 100_000),
+        })
+        .collect();
+    results.sort_by(|a, b| b.name.cmp(&a.name));
+    results
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FindLocalFile {
+    pub path: String,
+    pub name: String,
+    pub folder: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+pub fn find_local_files(query: &str) -> Vec<FindLocalFile> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    // Reuse the user file search as the find results
+    search_user_files(q)
+        .into_iter()
+        .map(|f| FindLocalFile {
+            path: f.path,
+            name: f.name,
+            folder: f.folder,
+            ext: f.ext,
+            size_bytes: f.size_bytes,
+            modified_ms: f.modified_ms,
+        })
+        .collect()
 }
 
 /// Clears the relevance cache and bumps its generation. Called by the downloads/fs watcher.

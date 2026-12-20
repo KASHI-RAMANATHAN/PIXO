@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { PetSprite } from './components/PetSprite';
 import { CommandPill } from './components/CommandPill';
+import { MemoryStash } from './components/MemoryStash';
 import { DeskProps } from './components/DeskProps';
 import { DownloadWatchdogBubble, VitalsMoodOverlay } from './components/OsSuperpowersLayer';
 import LandingPage from './landing/LandingPage';
@@ -28,6 +29,13 @@ import {
   openViaOpener,
 } from './utils/localRouter';
 import {
+  classifyIntent,
+  isHighConfidenceLocal,
+  resolveLocalRoute,
+  recordCorrection,
+  reinforceAlias,
+} from './utils/intentClassifier';
+import {
   tokenizeCommand,
   executeFastCommand,
   capContextForAi,
@@ -36,6 +44,8 @@ import {
   FIX_CODE_MAX_SEND_CHARS,
   parseCodeWithAst,
 } from './utils/commandAst';
+import { assembleContextPackage, buildLocalContextString } from './utils/contextPackage';
+import { salienceGateCall, computeSalience, shouldCallCloud } from './utils/salienceGate';
 import { detectClipboardTool } from './utils/clipboardTools';
 import { runPetAssist, runAiRoute, looksLikeResume, resolveProxyUrl } from './utils/aiClient';
 import { MAX_ARTICLE_CHARS, matchSummarizeCommand, summarizeWebpageOrScreen } from './utils/pageSummarizer';
@@ -54,6 +64,23 @@ import {
 } from './state/xpStore';
 import { checkCallStatus, createCallWatchdog } from './utils/callWatchdog';
 import { subscribeSystemVitals } from './utils/systemVitals';
+import {
+  subscribe,
+  publish,
+  TOPICS,
+  addRule,
+  getProactiveState,
+  setProactiveEnabled,
+  setSpeechEnqueuer,
+  updateCodingSession,
+  tickProactive,
+  fireTimeOfDay,
+  connectWindowFocus,
+  connectMediaStatus,
+  connectVitals,
+  connectAppSwitch,
+  getStaticSuggestion,
+} from './utils/proactiveBus';
 import { subscribeDownloadsWatchdog } from './utils/downloadsWatchdog';
 import { pickScreenColor } from './utils/screenEyedropper';
 import { searchFileContents } from './utils/contentSearch';
@@ -126,6 +153,7 @@ import {
   readLocalDocument,
   revealPathViaOpener,
   runSafeMacro,
+  recordLocalAction,
   sanitizeNoteFilename,
   searchUserFiles,
   setClickThrough,
@@ -143,6 +171,7 @@ import {
 
 type PetState = 'idle' | 'listening' | 'executing' | 'coding' | 'success' | 'alert' | 'dragged' | 'thinking' | 'running' | 'editing' | 'review' | 'failed';
 type PillTab = 'chat' | 'home' | 'build' | 'stash' | 'settings';
+type MemoryStashOpen = boolean;
 type PetType = 'bitbot' | 'mochicat' | 'sprout' | 'kurobear';
 type VibeType = 'bestie' | 'hype' | 'silent';
 
@@ -384,8 +413,11 @@ export default function App() {
     dispatchPet({ type: PET_STATE_ACTIONS.SET_PILL_OPEN, value: Boolean(value) });
   }, []);
   const [activeTab, setActiveTab] = useState<PillTab>('chat');
+  const [memoryStashOpen, setMemoryStashOpen] = useState<MemoryStashOpen>(false);
   const chat = useChatStore({ petName: petConfig.petName, vibe: petConfig.vibe });
   const [showHint, setShowHint] = useState(true);
+
+
   const [dropActive, setDropActive] = useState(false);
 
   const [execProgress, setExecProgress] = useState(0);
@@ -1131,9 +1163,15 @@ export default function App() {
   // System Vitals Mood Engine + Downloads Folder Watchdog (async Rust background loops)
   useEffect(() => {
     if (viewMode !== 'overlay') return;
-    const unsubVitals = subscribeSystemVitals((nextVitals) => {
-      setVitals(nextVitals);
-    });
+          // Phase 5: proactive event bus — connect sensors to rules
+      setSpeechEnqueuer(enqueueSpeech);
+      connectWindowFocus();
+      connectVitals(subscribeSystemVitals);
+      connectMediaStatus(subscribeMediaStatus);
+
+      const unsubVitals = subscribeSystemVitals((nextVitals) => {
+        setVitals(nextVitals);
+      });
     let dismissTimer: number | null = null;
     const unsubDownloads = subscribeDownloadsWatchdog((notice) => {
       setDownloadNotice(notice);
@@ -1143,10 +1181,19 @@ export default function App() {
         setDownloadNotice((cur) => (cur?.path === notice.path ? null : cur));
       }, 15_000);
     });
+    // Phase 5: proactive tick — runs every 10s to update coding session & evaluate rules
+    const proactiveTickId = window.setInterval(() => {
+      tickProactive(10_000);
+    }, 10_000);
+
+    // Fire time-of-day greeting on mount (throttled by rule)
+    fireTimeOfDay();
+
     return () => {
       unsubVitals();
       unsubDownloads();
       if (dismissTimer !== null) window.clearTimeout(dismissTimer);
+      window.clearInterval(proactiveTickId);
     };
   }, [viewMode]);
 
@@ -1240,6 +1287,36 @@ export default function App() {
       let cappedContext = '';
       let wasTruncated = cmdCap.truncated;
       let screenTruncated = false;
+
+      // Phase 3: inject local context package BEFORE any cloud call.
+      // Assembles pet state + memory + recent outcomes + foreground app + recent chat.
+      if (payload.command && !isScreenMode && !isPageExplainMode) {
+        try {
+          // Build pet state snippet inline from available state
+          const petSnippet = [
+            `Pet: ${petConfig.petName}`,
+            `Level: ${petMachine.level || 1}`,
+            `Vibe: ${petConfig.vibe}`,
+            petState.focusActive ? `Focus: ${Math.round(petState.focusSecondsLeft / 60)}m left` : 'Focus: idle',
+            `Streak: ${petMachine.streak || 0}d`,
+          ].join(' | ');
+
+          const ctxString = await buildLocalContextString(
+            payload.command,
+            '',
+            petSnippet
+          );
+          if (ctxString && ctxString.length > 0) {
+            const withCtx = `--- LOCAL CONTEXT ---\r\n${ctxString}\r\n--- END CONTEXT ---\r\n\r\n${rawContext}`;
+            cappedContext = withCtx.length <= MAX_CONTEXT_CHARS
+              ? withCtx
+              : withCtx.slice(0, MAX_CONTEXT_CHARS) + '... [truncated]';
+            wasTruncated = true;
+          }
+        } catch {
+          // Context injection is optional — fall back to no context
+        }
+      }
 
       if (isScreenMode) {
         const sc = capScreenInput(rawContext, isUnlimited);
@@ -1353,6 +1430,12 @@ export default function App() {
             { message: data.reaction || 'Code ready!' },
             { badge: parsed.badge, code: fixSnippet, ms: 6000 }
           );
+          // Phase 5: publish code fix done event to proactive bus
+          void publish(TOPICS.CODE_FIX_DONE, {
+            success: true,
+            description: data.headline || 'Code fix applied',
+            time: Date.now(),
+          });
         } else {
           flashSuccess(
             'default',
@@ -1386,29 +1469,53 @@ export default function App() {
         say('error', { message: msg });
       }
     },
-    [petConfig.petName, petConfig.vibe, proState.active, byokState, isOffline, startExecuting, stopExecuting, flashSuccess, say]
+    [petConfig.petName, petConfig.vibe, proState.active, byokState, isOffline, startExecuting, stopExecuting, flashSuccess, say, buildLocalContextString]
   );
 
   const handlePlannedCommand = useCallback(
     async (q: string) => {
+      // Phase 4: salience-gated cloud call.
+      // Only calls the cloud if the query is high-value enough.
+      // Otherwise falls back to local behavior with honest messaging.
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 15000);
-      let route: { type: string; reply: string; steps: any[]; followUpPrompt: string } | null = null;
-      try {
-        route = await runAiRoute({
-          prompt: q,
-          context: '',
-          petName: petConfig.petName,
-          vibe: petConfig.vibe,
-          signal: controller.signal,
+      
+      const gateResult = await salienceGateCall({
+        query: q,
+        command: '',
+        context: {
+          focusActive: petState.focusActive,
+          focusSecondsLeft: petState.focusSecondsLeft,
+        },
+        petName: petConfig.petName,
+        vibe: petConfig.vibe,
+        signal: controller.signal,
+        estimatedTokens: 300,
+      });
+      
+      window.clearTimeout(timeoutId);
+      
+      // If cloud was skipped, show the skip message
+      if (!gateResult.called) {
+        const msg = gateResult.message;
+        setResult({
+          kind: msg.kind || 'info',
+          badge: msg.badge || 'LOCAL',
+          headline: msg.headline,
+          bullets: [msg.detail],
+          fixSnippet: '',
         });
-      } catch (err: any) {
-        window.clearTimeout(timeoutId);
+        flashSuccess('default', { message: msg.detail }, { badge: msg.badge || 'LOCAL', ms: 4000 });
+        return;
+      }
+      
+      // If cloud call failed (offline, unreachable), show error
+      if (gateResult.result === null && gateResult.error) {
         const msg =
-          err?.name === 'AbortError'
+          gateResult.error?.name === 'AbortError'
             ? 'Router timed out after 15 seconds.'
-            : err instanceof Error && err.message
-              ? err.message
+            : gateResult.error instanceof Error && gateResult.error.message
+              ? gateResult.error.message
               : 'Could not route that request.';
         setResult({
           kind: 'error',
@@ -1419,7 +1526,9 @@ export default function App() {
         });
         return;
       }
-      window.clearTimeout(timeoutId);
+      
+      // Cloud call succeeded — use the result
+      const route = gateResult.result;
 
       if (route?.type === 'answer') {
         // FIX: Render the actual reply text, not "Done"
@@ -1511,6 +1620,12 @@ export default function App() {
                       : `Opened ${filename}.txt in Notepad`,
                     bullets: [reply],
                     fixSnippet: content,
+                  });
+                  // Phase 5: publish notepad saved event to proactive bus
+                  void publish(TOPICS.NOTEPAD_SAVED, {
+                    filename: noteRes.filename || filename,
+                    path: noteRes.path || '',
+                    time: Date.now(),
                   });
                 } else if (!noteRes.needsOverwrite) {
                   setResult({
@@ -1613,6 +1728,13 @@ export default function App() {
                       ...[reply].filter(Boolean),
                     ],
                     fixSnippet: '',
+                  });
+                  // Phase 5: publish project scaffold done event to proactive bus
+                  void publish(TOPICS.PROJECT_SCAFFOLD_DONE, {
+                    success: true,
+                    projectName,
+                    fileCount: files.length,
+                    time: Date.now(),
                   });
                 } else if (projectRes.needsOverwrite) {
                   // Phase 5: overwrite-confirm on existing project.
@@ -1903,7 +2025,7 @@ export default function App() {
         });
       }
     },
-    [petConfig.petName, petConfig.vibe, callPetAi, flashSuccess]
+    [petConfig.petName, petConfig.vibe, petState.focusActive, petState.focusSecondsLeft, callPetAi, flashSuccess, salienceGateCall, computeSalience, shouldCallCloud]
   );
 
   const handleOpenProActivation = useCallback(() => {
@@ -2235,6 +2357,12 @@ export default function App() {
           notePath: editorRes.path,
           noteFilename: editorRes.filename,
         });
+        // Phase 5: publish notepad saved event to proactive bus
+        void publish(TOPICS.NOTEPAD_SAVED, {
+          filename: editorRes.filename || noteSlug,
+          path: editorRes.path || '',
+          time: Date.now(),
+        });
         setActiveTab('home');
         setPillOpen(true);
 
@@ -2424,11 +2552,18 @@ export default function App() {
     flashSuccess('panic_clean_undo', { count });
   }, [lastCleanUndo, petConfig.vibe, startExecuting, flashSuccess]);
 
+  // === GEN Z ACTION: MEMORY STASH (local memory view/delete/export) ===
+  const handleOpenMemoryStash = useCallback(() => {
+    soundSynth.playClick();
+    setMemoryStashOpen(true);
+  }, []);
+
   // === GEN Z ACTION 2: LOCKED IN (focus timer + brown noise + headphones) ===
   const handleToggleLockedIn = useCallback(() => {
     soundSynth.playClick();
     if (focusActive) {
       focusClockRef.current.stop();
+      const elapsed = (focusClockRef.current.elapsedMs && focusClockRef.current.elapsedMs()) || 0;
       setFocusActive(false);
       setFocusSecondsLeft(FOCUS_SECONDS);
       if (soundActive.brown) {
@@ -2436,6 +2571,10 @@ export default function App() {
         setSoundActive((s) => ({ ...s, brown: false }));
       }
       say('locked_in_stop');
+      // Phase 5: publish locked in end event to proactive bus
+      void publish(TOPICS.LOCKED_IN_END, { durationMs: elapsed, reason: 'user-stopped' });
+      // Update proactive coding session
+      updateCodingSession(false);
       return;
     }
 
@@ -2448,6 +2587,10 @@ export default function App() {
       setSoundActive((s) => ({ ...s, brown: Boolean(on) }));
     }
     flashSuccess('locked_in_start', { minutes: Math.ceil(startSeconds / 60) });
+    // Phase 5: publish locked in start event to proactive bus
+    void publish(TOPICS.LOCKED_IN_START, { durationMs: startSeconds * 1000, reason: 'user-started' });
+    // Update proactive coding session
+    updateCodingSession(true);
   }, [focusActive, soundActive.brown, focusSecondsLeft, flashSuccess, say]);
 
   // === ZERO-TOKEN LOCAL WEBPAGE / ARTICLE TL;DR + OPTIONAL AI EXPLAIN ===
@@ -2869,6 +3012,7 @@ export default function App() {
             fixSnippet: '',
           });
           flashSuccess('default', { message: `Opened ${fastResult.label} in your browser.` }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+          void recordLocalAction('open', fastResult.label, fastResult.url, true, 0);
           return;
         }
 
@@ -2892,6 +3036,7 @@ export default function App() {
             fixSnippet: '',
           });
           flashSuccess('default', { message: `Opened ${fastResult.label}.` }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+          void recordLocalAction('open', fastResult.label, fastResult.url, true, 0);
           return;
         }
 
@@ -2914,6 +3059,7 @@ export default function App() {
             bullets: [`Launched ${fastResult.label}.`],
             fixSnippet: '',
           });
+          void recordLocalAction('open', fastResult.label, fastResult.app, true, 0);
           return;
         }
 
@@ -2937,6 +3083,7 @@ export default function App() {
             fixSnippet: '',
           });
           flashSuccess('default', { message: `Opened ${fastResult.label}.` }, { badge: '0 TOKENS • LOCAL', ms: 4200 });
+          void recordLocalAction('open', fastResult.label, fastResult.path, true, 0);
           return;
         }
 
@@ -2967,6 +3114,7 @@ export default function App() {
             },
             { badge: '0 TOKENS • LOCAL', ms: 4200 }
           );
+          void recordLocalAction('find', fastResult.query, matches.length > 0 ? `Found ${matches.length} files` : 'No matches', matches.length > 0, 0);
           return;
         }
 
@@ -3009,6 +3157,7 @@ export default function App() {
               fixSnippet: '',
             });
             flashSuccess('default', { message: fastResult.route.detail }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+            void recordLocalAction('open', fastResult.route.headline, fastResult.route.url, true, 0);
             return;
           }
         }
@@ -3020,10 +3169,191 @@ export default function App() {
         }
       }
 
-      // All other natural language goes to AI
+      // Phase 3: local intent classifier — check for high-confidence local paths
+      // before escalating to AI. Uses memory-based typo corrections.
+      const intent = classifyIntent(q);
+      if (isHighConfidenceLocal(intent)) {
+        const localRoute = resolveLocalRoute(intent);
+        if (localRoute) {
+          // Record any corrections applied for learning
+          for (const corr of intent.corrections || []) {
+            recordCorrection(corr.from, corr.to);
+          }
+
+          // Execute the local route based on type
+          if (localRoute.type === 'open_web') {
+            const opened = await openViaOpener(localRoute.url);
+            if (!opened) {
+              setResult({
+                kind: 'error',
+                badge: '0 TOKENS • LOCAL',
+                headline: 'Browser not found',
+                bullets: ['Could not open the link.'],
+                fixSnippet: '',
+              });
+              return;
+            }
+            setResult({
+              kind: 'local',
+              badge: '0 TOKENS • LOCAL',
+              headline: `Opened ${localRoute.label}`,
+              bullets: [localRoute.label],
+              fixSnippet: '',
+            });
+            flashSuccess('default', { message: `Opened ${localRoute.label} in your browser.` }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+            void recordLocalAction('open', localRoute.label, localRoute.url, true, 0);
+            void reinforceAlias(localRoute.label, localRoute.url, true);
+            return;
+          }
+
+          if (localRoute.type === 'open_app') {
+            const openRes = await openUrlOrApp(localRoute.app);
+            if (!openRes.ok) {
+              setResult({
+                kind: 'error',
+                badge: '0 TOKENS • LOCAL',
+                headline: `App not found: ${localRoute.label}`,
+                bullets: [openRes.error || `App not found: ${localRoute.label}`],
+                fixSnippet: '',
+              });
+              return;
+            }
+            setResult({
+              kind: 'local',
+              badge: '0 TOKENS • LOCAL',
+              headline: `Opened ${localRoute.label}`,
+              bullets: [`Launched ${localRoute.label}.`],
+              fixSnippet: '',
+            });
+            void recordLocalAction('open', localRoute.label, localRoute.app, true, 0);
+            void reinforceAlias(localRoute.label, localRoute.app, true);
+            return;
+          }
+
+          if (localRoute.type === 'open_file') {
+            const res = await openPathViaOpener(localRoute.path);
+            if (!res.ok) {
+              setResult({
+                kind: 'error',
+                badge: '0 TOKENS • LOCAL',
+                headline: `Could not open ${localRoute.path}`,
+                bullets: [res.error || 'File open failed.'],
+                fixSnippet: '',
+              });
+              return;
+            }
+            setResult({
+              kind: 'local',
+              badge: '0 TOKENS • LOCAL',
+              headline: `Opened ${localRoute.label}`,
+              bullets: ['File opened.'],
+              fixSnippet: '',
+            });
+            flashSuccess('default', { message: `Opened ${localRoute.label}.` }, { badge: '0 TOKENS • LOCAL', ms: 4200 });
+            void recordLocalAction('open', localRoute.label, localRoute.path, true, 0);
+            return;
+          }
+
+          if (localRoute.type === 'find_file') {
+            const searchRes = await searchUserFiles(localRoute.query);
+            const matches = searchRes.files as FileSearchResult[];
+            setResult({
+              kind: 'files',
+              badge: '0 TOKENS • LOCAL',
+              headline:
+                matches.length > 0
+                  ? `${matches.length} file${matches.length === 1 ? '' : 's'} for "${localRoute.query}"`
+                  : `No matches for "${localRoute.query}"`,
+              bullets: ['Scanned Downloads, Desktop, Documents, and available drives.'],
+              fixSnippet: '',
+              files: matches,
+            });
+            flashSuccess(
+              'default',
+              {
+                message:
+                  matches.length > 0
+                    ? `Found ${matches.length} local file${matches.length === 1 ? '' : 's'}.`
+                    : `No local files matched.`,
+              },
+              { badge: '0 TOKENS • LOCAL', ms: 4200 }
+            );
+            void recordLocalAction('find', localRoute.query, matches.length > 0 ? `Found ${matches.length} files` : 'No matches', matches.length > 0, 0);
+            return;
+          }
+
+          if (localRoute.type === 'local_web') {
+            const localRouteResult = matchLocalCommand(localRoute.query);
+            if (localRouteResult && localRouteResult.url) {
+              await openViaOpener(localRouteResult.url);
+              setResult({
+                kind: 'local',
+                badge: '0 TOKENS • LOCAL',
+                headline: localRouteResult.headline,
+                bullets: [localRouteResult.detail],
+                fixSnippet: '',
+              });
+              flashSuccess('default', { message: localRouteResult.detail }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+              void recordLocalAction('open', localRouteResult.headline, localRouteResult.url, true, 0);
+            }
+            return;
+          }
+
+          if (localRoute.type === 'mail') {
+            const mailResult = matchLocalCommand(`mail ${localRoute.query}`);
+            if (mailResult && mailResult.url) {
+              await openViaOpener(mailResult.url);
+              setResult({
+                kind: 'local',
+                badge: '0 TOKENS • LOCAL',
+                headline: mailResult.headline,
+                bullets: [mailResult.detail],
+                fixSnippet: '',
+              });
+              flashSuccess('default', { message: mailResult.detail }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
+            }
+            return;
+          }
+
+          if (localRoute.type === 'coffee') {
+            await handleToggleCoffeeMode(localRoute.enabled);
+            return;
+          }
+
+          if (localRoute.type === 'compress') {
+            await handleCompressImage(localRoute.target);
+            return;
+          }
+
+          if (localRoute.type === 'eyedropper') {
+            await handlePickScreenColor();
+            return;
+          }
+
+          if (localRoute.type === 'grep') {
+            await handleGrepFiles(localRoute.keyword);
+            return;
+          }
+
+          if (localRoute.type === 'macro') {
+            const outcome = await runSafeMacro(localRoute.macroId);
+            setResult({
+              kind: outcome.ok ? 'local' : 'error',
+              headline: MACRO_META[localRoute.macroId]?.label || localRoute.macroId,
+              bullets: [outcome.summary, ...(outcome.detail ? [outcome.detail] : [])],
+              fixSnippet: '',
+            });
+            flashSuccess('default', { message: outcome.summary }, { badge: '0 TOKENS • LOCAL', ms: 3800 });
+            void recordLocalAction('macro', localRoute.macroId, outcome.summary, outcome.ok, 0);
+            return;
+          }
+        }
+      }
+
+      // All other natural language goes to AI (with context package injection)
       await handlePlannedCommand(q);
     },
-    [command, targetRole, proState.active, handlePanicClean, handleToggleLockedIn, handleFixCode, handleReadScreen, handleLocalSummarize, handleWriteInNotepad, handleToggleCoffeeMode, handleCompressImage, handlePickScreenColor, handleGrepFiles, handleActivateLicense, handleDeactivateLicense, handlePlannedCommand, callPetAi, flashSuccess]
+    [command, targetRole, proState.active, handlePanicClean, handleToggleLockedIn, handleFixCode, handleReadScreen, handleLocalSummarize, handleWriteInNotepad, handleToggleCoffeeMode, handleCompressImage, handlePickScreenColor, handleGrepFiles, handleActivateLicense, handleDeactivateLicense, handlePlannedCommand, callPetAi, flashSuccess, classifyIntent, isHighConfidenceLocal, resolveLocalRoute, recordCorrection, reinforceAlias, openViaOpener, openUrlOrApp, openPathViaOpener, searchUserFiles, matchLocalCommand, runSafeMacro, MACRO_META]
   );
 
   const handleApplyClipboardTool = useCallback(async () => {
@@ -3733,6 +4063,11 @@ export default function App() {
           </button>
         </div>
       )}
+      {/* Local memory STASH panel (user control: view/delete/export) */}
+      {memoryStashOpen && (
+        <MemoryStash onClose={() => setMemoryStashOpen(false)} />
+      )}
+
       {/* Browser preview fallback modal for `open_text_in_editor` */}
       {notepadPreview && (
         <div

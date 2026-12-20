@@ -1156,6 +1156,178 @@ function detectEditorName() {
 }
 
 /**
+ * Local memory: write a fact.
+ */
+export async function rememberFact(input) {
+  const invoke = getInvoke();
+  if (!invoke) return { ok: false, simulated: true };
+  try {
+    return await invoke('remember_fact', { input });
+  } catch (err) {
+    return { ok: false, error: String(err || 'rememberFact failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: search ranked hits.
+ */
+export async function searchMemory(query, limit) {
+  const invoke = getInvoke();
+  if (!invoke) return { hits: [], simulated: true };
+  try {
+    return await invoke('search_memory', { query, limit: limit || 20 });
+  } catch (err) {
+    return { hits: [], error: String(err || 'searchMemory failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: list facts.
+ */
+export async function listFacts(limit) {
+  const invoke = getInvoke();
+  if (!invoke) return { facts: [], simulated: true };
+  try {
+    return await invoke('list_facts', { limit: limit || 100 });
+  } catch (err) {
+    return { facts: [], error: String(err || 'listFacts failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: list episodes.
+ */
+export async function listEpisodes(limit) {
+  const invoke = getInvoke();
+  if (!invoke) return { episodes: [], simulated: true };
+  try {
+    return await invoke('list_episodes', { limit: limit || 100 });
+  } catch (err) {
+    return { episodes: [], error: String(err || 'listEpisodes failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: list tool outcomes.
+ */
+export async function listOutcomes(limit) {
+  const invoke = getInvoke();
+  if (!invoke) return { outcomes: [], simulated: true };
+  try {
+    return await invoke('list_outcomes', { limit: limit || 100 });
+  } catch (err) {
+    return { outcomes: [], error: String(err || 'listOutcomes failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: delete a fact.
+ */
+export async function deleteFact(id) {
+  const invoke = getInvoke();
+  if (!invoke) return { ok: false, simulated: true };
+  try {
+    return await invoke('delete_fact', { id });
+  } catch (err) {
+    return { ok: false, error: String(err || 'deleteFact failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: delete an episode.
+ */
+export async function deleteEpisode(id) {
+  const invoke = getInvoke();
+  if (!invoke) return { ok: false, simulated: true };
+  try {
+    return await invoke('delete_episode', { id });
+  } catch (err) {
+    return { ok: false, error: String(err || 'deleteEpisode failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: delete a tool outcome.
+ */
+export async function deleteOutcome(id) {
+  const invoke = getInvoke();
+  if (!invoke) return { ok: false, simulated: true };
+  try {
+    return await invoke('delete_outcome', { id });
+  } catch (err) {
+    return { ok: false, error: String(err || 'deleteOutcome failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: export all memory as JSON.
+ */
+export async function exportMemory() {
+  const invoke = getInvoke();
+  if (!invoke) return { export: null, simulated: true };
+  try {
+    return await invoke('export_memory');
+  } catch (err) {
+    return { export: null, error: String(err || 'exportMemory failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: clear all memory.
+ */
+export async function clearAllMemory() {
+  const invoke = getInvoke();
+  if (!invoke) return { ok: false, simulated: true };
+  try {
+    await invoke('clear_all_memory');
+    return { ok: true, simulated: false };
+  } catch (err) {
+    return { ok: false, error: String(err || 'clearAllMemory failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: get the memory file path.
+ */
+export async function memoryPath() {
+  const invoke = getInvoke();
+  if (!invoke) return { path: null, simulated: true };
+  try {
+    return await invoke('memory_path');
+  } catch (err) {
+    return { path: null, error: String(err || 'memoryPath failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: build a compact memory prompt for a query (injected before cloud calls).
+ */
+export async function buildMemoryPrompt(query, limit) {
+  const invoke = getInvoke();
+  if (!invoke) return { prompt: '', simulated: true };
+  try {
+    return await invoke('build_memory_prompt', { query, limit: limit || 10 });
+  } catch (err) {
+    return { prompt: '', error: String(err || 'buildMemoryPrompt failed'), simulated: false };
+  }
+}
+
+/**
+ * Local memory: log a successful local action (episode + outcome + auto-extract).
+ * Called by the command dispatcher AFTER a successful "open X" / "find Y" / alias resolution,
+ * BEFORE any cloud call.
+ */
+export async function recordLocalAction(tool, query, answer, ok, ms) {
+  const invoke = getInvoke();
+  if (!invoke) return { episode_id: '', outcome_id: '', auto_extracted: false, simulated: true };
+  try {
+    return await invoke('log_successful_action', { tool, query, answer, ok, ms: ms || 0 });
+  } catch (err) {
+    return { episode_id: '', outcome_id: '', auto_extracted: false, error: String(err || 'recordLocalAction failed'), simulated: false };
+  }
+}
+
+/**
  * Reads text from the active screen/foreground window.
  */
 export async function readActiveScreen() {
