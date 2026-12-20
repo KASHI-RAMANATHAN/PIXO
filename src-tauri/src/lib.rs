@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -1156,7 +1156,7 @@ pub fn open_url_or_app(target: String) -> Result<String, String> {
 
     let url = if lower.starts_with("http://") || lower.starts_with("https://") {
         if lower.starts_with("http://") {
-            format!("https://{}", trimmed[7..])
+            format!("https://{}", &trimmed[7..])
         } else {
             trimmed.to_string()
         }
@@ -1272,7 +1272,7 @@ pub fn find_local_files(query: String) -> Result<Vec<LocalFileResult>, String> {
 
     let mut scan_root = |root: &Path, label: &str, max_depth: usize| {
         if let Some(ref drive) = drive_opt {
-            if !root.to_string_lossy().starts_with(format!("{}:\\", drive)) {
+            if !root.to_string_lossy().starts_with(&format!("{}:\\", drive)) {
                 return;
             }
         }
@@ -1415,7 +1415,7 @@ fn walk_find_dir_limited(
             };
 
             results.push(LocalFileResult {
-                name,
+                name: name.clone(),
                 path: canonical_path,
                 folder: folder_label.to_string(),
                 ext,
@@ -1725,20 +1725,25 @@ pub fn set_agent_state(payload: AgentStatePayload) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_agent_say_text() -> String {
-    let guard = AGENT_SAY_TEXT.lock().unwrap_or_default();
-    guard.clone().unwrap_or_default()
+    if let Ok(guard) = AGENT_SAY_TEXT.lock() {
+        guard.clone().unwrap_or_default()
+    } else {
+        String::new()
+    }
 }
 
 #[tauri::command]
 pub fn clear_agent_say_text() -> Result<(), String> {
-    let mut guard = AGENT_SAY_TEXT.lock().unwrap_or_default();
-    *guard = None;
+    if let Ok(mut guard) = AGENT_SAY_TEXT.lock() {
+        *guard = None;
+    }
     Ok(())
 }
 
 /// Starts the coding-agent HTTP listener on 127.0.0.1:47621
 pub fn start_agent_listener(app: tauri::AppHandle) {
     std::thread::spawn(move || {
+        use tauri::Emitter;
         let listener = match std::net::TcpListener::bind("127.0.0.1:47621") {
             Ok(l) => l,
             Err(e) => {
@@ -1780,7 +1785,7 @@ pub fn start_agent_listener(app: tauri::AppHandle) {
                     let mut content_length = 0usize;
                     let mut headers_end = 0;
                     for (i, line) in lines.iter().enumerate().skip(1) {
-                        if line.is_empty() || line == "\r" {
+                        if line.trim().is_empty() {
                             headers_end = i;
                             break;
                         }
@@ -1821,9 +1826,8 @@ pub fn start_agent_listener(app: tauri::AppHandle) {
                                     "source": source
                                 });
                                 
-                                if let Some(app_handle) = app.try_clone() {
-                                    let _ = app_handle.emit("pixo://agent-state", event_data);
-                                }
+                                let app_handle = app.clone();
+                                let _ = app_handle.emit("pixo://agent-state", event_data);
                                 
                                 // Auto-reset to idle after 8 seconds
                                 std::thread::sleep(std::time::Duration::from_secs(8));
@@ -1842,8 +1846,9 @@ pub fn start_agent_listener(app: tauri::AppHandle) {
                                 
                                 // Store sanitized text
                                 {
-                                    let mut guard = AGENT_SAY_TEXT.lock().unwrap_or_default();
-                                    *guard = Some(sanitized.clone());
+                                    if let Ok(mut guard) = AGENT_SAY_TEXT.lock() {
+                                        *guard = Some(sanitized.clone());
+                                    }
                                 }
                                 
                                 // Emit event to frontend
@@ -1851,9 +1856,8 @@ pub fn start_agent_listener(app: tauri::AppHandle) {
                                     "text": sanitized
                                 });
                                 
-                                if let Some(app_handle) = app.try_clone() {
-                                    let _ = app_handle.emit("pixo://agent-say", event_data);
-                                }
+                                let app_handle = app.clone();
+                                let _ = app_handle.emit("pixo://agent-say", event_data);
                                 
                                 let json = serde_json::json!({"ok": true, "text": sanitized});
                                 (json.to_string(), 200, "application/json")
@@ -2518,7 +2522,7 @@ pub fn generate_deliverable(kind: String, filename: String, content: String) -> 
             let path = outputs_dir.join(&final_name);
             fs::write(&path, content.as_bytes())
                 .map_err(|e| format!("Could not write CSV: {}", e))?;
-            (path, format!("CSV saved to {}", path.display()))
+            (path.clone(), format!("CSV saved to {}", path.display()))
         },
         "slides" | "presentation" | "deck" => {
             // Generate standalone HTML presentation
@@ -2531,7 +2535,7 @@ pub fn generate_deliverable(kind: String, filename: String, content: String) -> 
             let path = outputs_dir.join(&final_name);
             fs::write(&path, html_content.as_bytes())
                 .map_err(|e| format!("Could not write HTML: {}", e))?;
-            (path, format!("Presentation saved to {}", path.display()))
+            (path.clone(), format!("Presentation saved to {}", path.display()))
         },
         "doc" | "md" | "markdown" => {
             let final_name = if safe_name.to_lowercase().ends_with(".md") {
@@ -2542,7 +2546,7 @@ pub fn generate_deliverable(kind: String, filename: String, content: String) -> 
             let path = outputs_dir.join(&final_name);
             fs::write(&path, content.as_bytes())
                 .map_err(|e| format!("Could not write document: {}", e))?;
-            (path, format!("Document saved to {}", path.display()))
+            (path.clone(), format!("Document saved to {}", path.display()))
         },
         _ => return Err(format!("Unknown deliverable kind: {}. Supported: csv, slides, doc, md", kind)),
     };
@@ -2828,6 +2832,11 @@ fn fit_window_to_work_area(window: &tauri::WebviewWindow, width: f64, height: f6
 /// Hosts Tauri command wrappers in a submodule so `#[tauri::command]` macro exports
 /// do not collide (E0255) with `pub` functions defined at the crate root.
 pub mod commands {
+    use serde::{Deserialize, Serialize};
+    use std::fs;
+    use std::path::PathBuf;
+    use crate::{user_home_dir, fit_window_to_work_area};
+
     #[tauri::command]
     pub fn set_click_through(window: tauri::WebviewWindow, ignore: bool) -> Result<(), String> {
         window
@@ -3015,7 +3024,7 @@ pub mod commands {
         super::check_call_active()
     }
 
-    #[derive(Debug, Clone, Serialize)]
+    #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct AgentHooksStatus {
         pub listener_active: bool,
@@ -3068,7 +3077,7 @@ pub mod commands {
                 let existing: Option<serde_json::Value> = if settings_path.exists() {
                     fs::read_to_string(&settings_path)
                         .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 } else {
                     None
                 };
@@ -3081,7 +3090,7 @@ pub mod commands {
                     .as_object()
                     .and_then(|obj| obj.get("hooks").and_then(|h| h.as_object()))
                     .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
+                    .unwrap_or_else(|| serde_json::Map::new());
                 
                 let pixo_hooks = serde_json::json!({
                     "UserPromptSubmit": {
@@ -3102,7 +3111,7 @@ pub mod commands {
                     }
                 });
                 
-                let merged_hooks = serde_json::Map::new();
+                let mut merged_hooks = serde_json::Map::new();
                 for (key, value) in hooks {
                     merged_hooks.insert(key, value);
                 }
@@ -3192,9 +3201,9 @@ process.stdout.write(JSON.stringify({ status: 'ready', port: 47621 }) + '\n');
             
             // Get current position
             if let Ok(pos) = window.outer_position() {
-                let new_y = (pos.y - 390.0).max(area.position.y as f64 / scale);
+                let new_y = (pos.y as f64 - 390.0).max(area.position.y as f64 / scale);
                 let _ = window.set_position(tauri::LogicalPosition::new(
-                    pos.x,
+                    pos.x as f64,
                     new_y,
                 ));
             }
@@ -3370,10 +3379,10 @@ pub fn run() {
             commands::check_call_active,
             commands::check_agent_hooks,
             commands::install_agent_hooks,
-            commands::get_agent_status,
-            commands::set_agent_state,
-            commands::get_agent_say_text,
-            commands::clear_agent_say_text,
+            get_agent_status,
+            set_agent_state,
+            get_agent_say_text,
+            clear_agent_say_text,
             generate_deliverable,
             manage_routine,
             run_routine_task,
