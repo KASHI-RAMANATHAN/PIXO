@@ -806,7 +806,7 @@ async function handleAiRoute(request, env, body, corsHeaders) {
 
   const geminiKey = String(env?.GEMINI_API_KEY || '').trim();
   const openrouterKey = String(env?.OPENROUTER_API_KEY || '').trim();
-  const allowedTools = new Set(['find_file', 'open_path', 'read_file', 'read_screen']);
+  const allowedTools = new Set(['find_file', 'open_path', 'read_file', 'read_screen', 'open_url']);
 
   async function tryGemini(model) {
     if (!geminiKey) throw new Error('No Gemini key');
