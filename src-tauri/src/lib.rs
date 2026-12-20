@@ -11,6 +11,7 @@ pub mod content_search;
 pub mod downloads_watchdog;
 pub mod eyedropper;
 mod pet_tools;
+pub mod finder;
 pub mod vitals_engine;
 
 const MAX_SEARCH_DEPTH: usize = 3;
@@ -1597,11 +1598,118 @@ pub fn read_active_screen() -> Result<String, String> {
 // === NEW MODULE 11: Coding Agent HTTP Listener (Phase 1) ===
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 static AGENT_STATE: AtomicU64 = AtomicU64::new(0);
 static AGENT_SAY_TEXT: Mutex<Option<String>> = Mutex::new(None);
 static ROUTINES_LOCK: Mutex<()> = Mutex::new(());
+
+// MCP server state persisted in app data so the UI button is idempotent.
+static MCP_RUNNING: AtomicBool = AtomicBool::new(false);
+static MCP_URL_STORE: OnceLock<String> = OnceLock::new();
+static MCP_SERVER_LOCK: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+/// Returns the URL the MCP server is listening on, if one was started.
+pub fn mcp_server_url() -> Option<String> {
+    MCP_URL_STORE.get().cloned()
+}
+
+/// Spawns the MCP stdin/stdout loop in the background and records its URL.
+pub fn start_mcp_server_loop(http_port: u16) -> Result<String, String> {
+    let dir = user_home_dir()
+        .ok_or_else(|| "Could not locate home directory.".to_string())?
+        .join(".pixo");
+    let _ = std::fs::create_dir_all(&dir);
+    let state_path = dir.join("mcp_state.json");
+
+    let url = format!("http://127.0.0.1:{}", http_port);
+    let state = serde_json::json!({
+        "server_url": url,
+        "pid": std::process::id(),
+        "started_at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+    let _ = std::fs::write(&state_path, serde_json::to_string_pretty(&state).unwrap_or_default());
+
+    MCP_URL_STORE.set(url.clone()).ok();
+    MCP_RUNNING.store(true, Ordering::SeqCst);
+
+    // Run the JSON-RPC loop on the current thread; the Tauri command returns
+    // immediately after storing the URL, and the loop continues via a detached
+    // spawn in the command wrapper below.
+    let _ = run_mcp_server_loop(http_port);
+    Ok(url)
+}
+
+/// Reads stdin line-by-line and answers a minimal JSON-RPC interface used by
+/// the `pixo-start` tool and its `pixo-run` alias.
+fn run_mcp_server_loop(http_port: u16) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let mut locked = stdin.lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match locked.read_line(&mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(format!("MCP stdin read error: {}", e)),
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let payload: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                let reply = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": "Parse error" }
+                });
+                let _ = writeln!(locked, "{}", reply);
+                continue;
+            }
+        };
+
+        let method = payload
+            .get("method")
+            .and_then(|m| m.as_str())
+            .unwrap_or("");
+        let method_lower = method.to_lowercase();
+
+        let reply = if method_lower == "pixo_start" || method_lower == "pixo-run" {
+            let tool_name = if method_lower == "pixo_start" {
+                "pixo_start"
+            } else {
+                "pixo_run_alias"
+            };
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": payload.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                "result": {
+                    "server_url": mcp_server_url().unwrap_or_else(|| format!("http://127.0.0.1:{}", http_port)),
+                    "running": MCP_RUNNING.load(Ordering::SeqCst),
+                    "tool": tool_name,
+                    "status": "ok"
+                }
+            })
+        } else {
+            let id = payload.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+            })
+        };
+
+        let _ = writeln!(locked, "{}", reply);
+    }
+}
+
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -3535,6 +3643,57 @@ process.stdout.write(JSON.stringify({ status: 'ready', port: 47621 }) + '\n');
     pub fn check_scheduled_tasks() -> Result<Vec<super::RoutineTask>, String> {
         super::check_scheduled_tasks()
     }
+
+    #[tauri::command]
+    pub fn start_mcp_server() -> Result<String, String> {
+        use std::process::Stdio;
+
+        let port = {
+            #[cfg(target_os = "windows")]
+            {
+                let p: u16 = std::env::var("PIXO_MCP_PORT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(47621);
+                p
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let p: u16 = std::env::var("PIXO_MCP_PORT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(47621);
+                p
+            }
+        };
+
+        // Idempotent start: if a MCP loop is already recorded, return its URL.
+        if MCP_RUNNING.load(Ordering::SeqCst) {
+            return mcp_server_url()
+                .ok_or_else(|| "MCP server state lost".to_string());
+        }
+
+        // Take the server slot so a second start does not spawn a second loop.
+        {
+            let mut slot = MCP_SERVER_LOCK.lock().map_err(|e| e.to_string())?;
+            if slot.is_some() {
+                return mcp_server_url()
+                    .ok_or_else(|| "MCP server already running".to_string());
+            }
+            let child = {
+                let mut cmd = std::process::Command::new(std::env::current_exe().to_string_lossy().into_owned());
+                cmd.arg("--pixo-mcp");
+                cmd.arg(port.to_string());
+                cmd.stdin(Stdio::piped());
+                cmd.stdout(Stdio::null());
+                cmd.stderr(Stdio::null());
+                cmd.spawn().map_err(|e| format!("Could not start MCP server: {}", e))?
+            };
+            *slot = Some(child);
+        }
+
+        super::start_mcp_server_loop(port)
+    }
 }
 
 pub fn run() {
@@ -3699,6 +3858,7 @@ pub fn run() {
             commands::check_call_active,
             commands::check_agent_hooks,
             commands::install_agent_hooks,
+            commands::start_mcp_server,
             commands::get_agent_status,
             commands::set_agent_state,
             commands::get_agent_say_text,
