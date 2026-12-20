@@ -1270,24 +1270,24 @@ pub fn find_local_files(query: String) -> Result<Vec<LocalFileResult>, String> {
     let mut results: Vec<LocalFileResult> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    let mut scan_root = |root: &Path, label: &str, max_depth: usize| {
+    let mut scan_root = |root: &Path, label: &str, max_depth: usize, seen: &mut std::collections::HashSet<String>| {
         if let Some(ref drive) = drive_opt {
             if !root.to_string_lossy().starts_with(&format!("{}:\\", drive)) {
                 return;
             }
         }
-        walk_find_dir_limited(root, label, 1, max_depth, &query_lower, &mut results, &mut seen);
+        walk_find_dir_limited(root, label, 1, max_depth, &query_lower, &mut results, seen);
     };
 
     // Always scan user folders
     for (label, root) in search_roots() {
-        scan_root(&root, &label, 3);
+        scan_root(&root, &label, 3, &mut seen);
     }
 
     // Scan secondary drives on Windows
     #[cfg(target_os = "windows")]
     for (label, root) in secondary_drive_roots() {
-        scan_root(&root, &label, 2);
+        scan_root(&root, &label, 2, &mut seen);
     }
 
     // Also scan top-level drive letters that might not be in secondary_drive_roots
@@ -1302,7 +1302,7 @@ pub fn find_local_files(query: String) -> Result<Vec<LocalFileResult>, String> {
                 if seen.iter().any(|p| p.starts_with(&format!("{}:\\", ch))) {
                     continue;
                 }
-                scan_root(&root, &label, 1);
+                scan_root(&root, &label, 1, &mut seen);
             }
         }
     }
@@ -1706,7 +1706,6 @@ pub fn sanitize_speech(text: &str) -> String {
     result
 }
 
-#[tauri::command]
 pub fn get_agent_status() -> AgentStatus {
     let state = AGENT_STATE.load(Ordering::SeqCst);
     AgentStatus {
@@ -1716,14 +1715,12 @@ pub fn get_agent_status() -> AgentStatus {
     }
 }
 
-#[tauri::command]
 pub fn set_agent_state(payload: AgentStatePayload) -> Result<(), String> {
     let state = str_to_agent_state(&payload.state);
     AGENT_STATE.store(state, Ordering::SeqCst);
     Ok(())
 }
 
-#[tauri::command]
 pub fn get_agent_say_text() -> String {
     if let Ok(guard) = AGENT_SAY_TEXT.lock() {
         guard.clone().unwrap_or_default()
@@ -1732,7 +1729,6 @@ pub fn get_agent_say_text() -> String {
     }
 }
 
-#[tauri::command]
 pub fn clear_agent_say_text() -> Result<(), String> {
     if let Ok(mut guard) = AGENT_SAY_TEXT.lock() {
         *guard = None;
@@ -2252,7 +2248,6 @@ pub struct RoutineResult {
 }
 
 /// Manage scheduled routine tasks (CRUD operations)
-#[tauri::command]
 pub fn manage_routine(action: String, task: Option<RoutineTask>) -> Result<Vec<RoutineTask>, String> {
     let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
     let routines_file = home.join(".pixo").join("routines.json");
@@ -2313,7 +2308,6 @@ pub fn manage_routine(action: String, task: Option<RoutineTask>) -> Result<Vec<R
 }
 
 /// Run a specific routine task (returns the prompt to be sent to /ai/route)
-#[tauri::command]
 pub fn run_routine_task(task_id: String) -> Result<RoutineResult, String> {
     let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
     let routines_file = home.join(".pixo").join("routines.json");
@@ -2327,7 +2321,7 @@ pub fn run_routine_task(task_id: String) -> Result<RoutineResult, String> {
         Vec::new()
     };
     
-    let task = tasks.iter().find(|t| t.id == task_id).ok_or_else(|| "Task not found".to_string())?;
+    let task = tasks.iter().find(|t| t.id == task_id).cloned().ok_or_else(|| "Task not found".to_string())?;
     
     // Return the prompt and update last_run
     let now = chrono_now();
@@ -2346,7 +2340,6 @@ pub fn run_routine_task(task_id: String) -> Result<RoutineResult, String> {
 }
 
 /// Get tasks that should be triggered now (called by the 30-second checker)
-#[tauri::command]
 pub fn check_scheduled_tasks() -> Result<Vec<RoutineTask>, String> {
     let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
     let routines_file = home.join(".pixo").join("routines.json");
@@ -2485,7 +2478,6 @@ fn extract_weekday_from_schedule(schedule: &str) -> i32 {
 
 /// Generates a deliverable file (csv, slides, doc, md) and opens it.
 /// Saves to %USERPROFILE%\Desktop\PIXO_Outputs\
-#[tauri::command]
 pub fn generate_deliverable(kind: String, filename: String, content: String) -> Result<DeliverableResult, String> {
     let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
     let desktop = home.join("Desktop");
@@ -3037,7 +3029,7 @@ pub mod commands {
 
     #[tauri::command]
     pub fn check_agent_hooks() -> AgentHooksStatus {
-        let home = user_home_dir().unwrap_or_else(|| PathBuf::from(".".into()));
+        let home = user_home_dir().unwrap_or_else(|| PathBuf::from("."));
         let pixo_dir = home.join(".pixo");
         let hook_script_path = pixo_dir.join("pixo-hook.js").to_string_lossy().to_string();
         
@@ -3218,6 +3210,45 @@ process.stdout.write(JSON.stringify({ status: 'ready', port: 47621 }) + '\n');
         Ok(())
     }
 
+    #[tauri::command]
+    pub fn get_agent_status() -> super::AgentStatus {
+        super::get_agent_status()
+    }
+
+    #[tauri::command]
+    pub fn set_agent_state(payload: super::AgentStatePayload) -> Result<(), String> {
+        super::set_agent_state(payload)
+    }
+
+    #[tauri::command]
+    pub fn get_agent_say_text() -> String {
+        super::get_agent_say_text()
+    }
+
+    #[tauri::command]
+    pub fn clear_agent_say_text() -> Result<(), String> {
+        super::clear_agent_say_text()
+    }
+
+    #[tauri::command]
+    pub fn generate_deliverable(kind: String, filename: String, content: String) -> Result<super::DeliverableResult, String> {
+        super::generate_deliverable(kind, filename, content)
+    }
+
+    #[tauri::command]
+    pub fn manage_routine(action: String, task: Option<super::RoutineTask>) -> Result<Vec<super::RoutineTask>, String> {
+        super::manage_routine(action, task)
+    }
+
+    #[tauri::command]
+    pub fn run_routine_task(task_id: String) -> Result<super::RoutineResult, String> {
+        super::run_routine_task(task_id)
+    }
+
+    #[tauri::command]
+    pub fn check_scheduled_tasks() -> Result<Vec<super::RoutineTask>, String> {
+        super::check_scheduled_tasks()
+    }
 }
 
 pub fn run() {
@@ -3379,14 +3410,14 @@ pub fn run() {
             commands::check_call_active,
             commands::check_agent_hooks,
             commands::install_agent_hooks,
-            get_agent_status,
-            set_agent_state,
-            get_agent_say_text,
-            clear_agent_say_text,
-            generate_deliverable,
-            manage_routine,
-            run_routine_task,
-            check_scheduled_tasks,
+            commands::get_agent_status,
+            commands::set_agent_state,
+            commands::get_agent_say_text,
+            commands::clear_agent_say_text,
+            commands::generate_deliverable,
+            commands::manage_routine,
+            commands::run_routine_task,
+            commands::check_scheduled_tasks,
             vitals_engine::get_system_vitals,
             eyedropper::pick_screen_color,
             content_search::search_file_contents
