@@ -1299,7 +1299,7 @@ pub fn find_local_files(query: String) -> Result<Vec<LocalFileResult>, String> {
             if root.is_dir() {
                 let label = format!("{}:", ch);
                 // Skip if already scanned via secondary_drive_roots or user folders
-                if seen.iter().any(|p| p.starts_with(&format!("{}:\\\", ch))) {
+                if seen.iter().any(|p| p.starts_with(&format!("{}:\\", ch))) {
                     continue;
                 }
                 scan_root(&root, &label, 1);
@@ -3397,9 +3397,6 @@ pub fn run() {
             content_search::search_file_contents
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Pixo");
+                .expect("error while running Pixo");
 }
-
-
-
 
