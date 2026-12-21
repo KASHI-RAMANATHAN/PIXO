@@ -4,6 +4,7 @@ import { activateProLicense, clearProState, isPro, loadProState } from '../state
 import { tokenizeCommand, executeFastCommand, capContextForAi, MAX_CONTEXT_CHARS, parseCodeWithAst } from '../utils/commandAst';
 import { panicClean, readActiveScreenText, searchUserFiles } from '../desktop/tauriBridge';
 import { runAiRoute } from '../utils/aiClient';
+import { getPetSimStatus, normalizePetSimState } from '../utils/petSimView';
 
 describe('PIXO feature suite', () => {
   beforeEach(() => {
@@ -199,35 +200,31 @@ describe('PIXO feature suite', () => {
     expect(seen).toEqual(['TO_IBM', 'to_ibm', 'to ibm']);
   });
 
-  it('unlocks Pro via creator master key without Dodo Payments', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
-      throw new Error('Dodo Payments should not be called');
+  it('does not accept hardcoded creator bypass keys on the client', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: false,
+      json: async () => ({ valid: false, message: 'Invalid license key.' }),
     });
 
-    const res = await activateProLicense('  kashi-creator-2026  '.toUpperCase().replace('KASHI', 'KASHI'));
-    // The real key check is case-insensitive after trim; use exact canonical key.
-    const realRes = await activateProLicense('KASHI-CREATOR-2026');
-    expect(realRes.ok).toBe(true);
-    expect(realRes.pro.active).toBe(true);
-    expect(realRes.pro.tier).toBe('pro');
-    expect(realRes.pro.plan).toBe('creator_lifetime');
-
-    const stored = JSON.parse(window.localStorage.getItem('deskpet_pro_v1'));
-    expect(stored.active).toBe(true);
-    expect(stored.plan).toBe('creator_lifetime');
-
-    expect(isPro()).toBe(true);
-    expect(loadProState().active).toBe(true);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    const res = await activateProLicense('KASHI-CREATOR-2026');
+    expect(res.ok).toBe(false);
+    expect(isPro()).toBe(false);
+    expect(loadProState().active).toBe(false);
+    // Must have attempted real validation (no local bypass).
+    expect(fetchSpy).toHaveBeenCalled();
   });
 
-  it('toggles Pro off and on for /creator-style testing', () => {
-    activateProLicense('KASHI-CREATOR-2026');
+  it('grants Pro only after a real Dodo validation and supports manual toggle off', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({ valid: true, license_key_instance_id: 'lki_test' }),
+    });
+
+    const res = await activateProLicense('REAL-DODO-KEY');
+    expect(res.ok).toBe(true);
     expect(isPro()).toBe(true);
     clearProState();
     expect(isPro()).toBe(false);
-    activateProLicense('KASHI-CREATOR-2026');
-    expect(isPro()).toBe(true);
   });
 
   it('runs panic clean locally without Worker API calls', async () => {
@@ -263,5 +260,44 @@ describe('PIXO feature suite', () => {
     const res = await readActiveScreenText();
     expect(res.text).toBe('local screen text');
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  describe('Local pet simulation view', () => {
+    it('normalizes and clamps read-only snapshot fields', () => {
+      const sim = normalizePetSimState({
+        version: 1,
+        energy: 140,
+        focus: -5,
+        mood: 64,
+        boredom: 12,
+        activity: 'coding',
+        moodLabel: 'content',
+        lastInteractionMs: 1700000000000,
+        timeOfDay: 'night',
+        circadian: { phase: 'night', energyDrainMultiplier: 1.18, focusGainMultiplier: 0.74, boredomGainMultiplier: 0.85, moodBias: -4 },
+      });
+      expect(sim).not.toBeNull();
+      expect(sim.energy).toBe(100);
+      expect(sim.focus).toBe(0);
+      expect(sim.activity).toBe('coding');
+      expect(sim.circadian.energyDrainMultiplier).toBeCloseTo(1.18);
+      expect(getPetSimStatus(sim)).toMatchObject({ label: 'coding', tone: 'focused', chip: 'coding · 100%' });
+    });
+
+    it('derives sleeping/bored status copy locally without network calls', () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+        throw new Error('No network for local pet simulation view');
+      });
+      const sleeping = normalizePetSimState({ energy: 22, focus: 10, mood: 30, boredom: 5, activity: 'sleeping', moodLabel: 'sleepy' });
+      const status = getPetSimStatus(sleeping);
+      expect(status).toMatchObject({ activity: 'sleeping', tone: 'sleeping', chip: 'sleeping · 22%' });
+      expect(status.title).toContain('Mood sleepy');
+      expect(status.actorClass).toBe('dp-actor--sim-sleeping');
+
+      const bored = normalizePetSimState({ energy: 80, boredom: 75, activity: 'idle' });
+      expect(getPetSimStatus(bored)).toMatchObject({ tone: 'bored' });
+      expect(getPetSimStatus(null)).toBeNull();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
   });
 });

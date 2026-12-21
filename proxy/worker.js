@@ -49,6 +49,9 @@ const RATE_WINDOW_MS = 10 * 60 * 1000;
 const OTP_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_FREE_LIMIT = 20;
 const LICENSE_CACHE_TTL_MS = 5 * 60 * 1000;
+const AI_ROUTE_CACHE_TTL_MS = 10 * 60 * 1000;
+const AI_ROUTE_CACHE_MAX_ENTRIES = 500;
+const AI_ROUTE_CACHE_VERSION = 'route-v2';
 
 const rateBuckets = new Map();
 const otpVerifyFailures = new Map();
@@ -825,21 +828,62 @@ async function handleAiPlan(request, env, body, corsHeaders) {
   return jsonResponse({ steps, finalInstruction }, 200, corsHeaders);
 }
 
-async function handleAiRoute(request, env, body, corsHeaders, cache) {
+async function sha256Hex(value) {
+  const bytes = new TextEncoder().encode(String(value ?? ''));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function buildAiRouteCacheKey(prompt, context) {
+  const normalized = [
+    AI_ROUTE_CACHE_VERSION,
+    String(prompt || '').trim().replace(/\s+/g, ' '),
+    String(context || '').trim().replace(/\s+/g, ' '),
+  ].join('\n');
+  return `pixo:route:${await sha256Hex(normalized)}`;
+}
+
+function aiRouteCacheGet(cache, key) {
+  if (!cache || typeof cache.get !== 'function') return null;
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(key);
+    return null;
+  }
+  // LRU touch
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry.data;
+}
+
+function aiRouteCacheSet(cache, key, data) {
+  if (!cache || typeof cache.set !== 'function') return;
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, { data, expiresAt: Date.now() + AI_ROUTE_CACHE_TTL_MS });
+  while (cache.size > AI_ROUTE_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+async function handleAiRoute(request, env, body, corsHeaders) {
   const prompt = String(body?.prompt || '').trim().slice(0, 1000);
   const context = String(body?.context || '').trim().slice(0, 3500);
   if (!prompt) {
     return jsonResponse({ error: 'Missing prompt.' }, 400, corsHeaders);
   }
 
-  // 10-minute in-memory cache for identical read-only prompts
-  const cacheKey = `pixo:${prompt}:${context ? crypto.createHash('sha256').update(context).digest('hex').slice(0, 16) : 'none'}`;
-  const cacheTTL = 10 * 60 * 1000;
-  // Use passed cache (env._cache from worker fetch handler)
-  const inMemoryCache = cache || (globalThis.__pixoCache || (globalThis.__pixoCache = new Map()));
-  const cached = inMemoryCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < cacheTTL) {
-    return jsonResponse(cached.data, 200, corsHeaders);
+  // 10-minute TTL + LRU cache for identical read-only prompt/context pairs.
+  // Uses Web Crypto (crypto.subtle) so it runs in Cloudflare Workers; keys are hashed.
+  const routeCache = env && env._cache instanceof Map ? env._cache : null;
+  const cacheKey = await buildAiRouteCacheKey(prompt, context);
+  const cachedAnswer = aiRouteCacheGet(routeCache, cacheKey);
+  if (cachedAnswer) {
+    return jsonResponse(cachedAnswer, 200, { ...corsHeaders, 'X-Cache': 'HIT' });
   }
 
   // Compact system instruction under 100 tokens - schema handles enforcement
@@ -1119,12 +1163,10 @@ async function handleAiRoute(request, env, body, corsHeaders, cache) {
     const reply = parsed?.r && typeof parsed.r === 'string' && parsed.r.trim()
       ? parsed.r.trim()
       : (parsed?.reply && typeof parsed.reply === 'string' && parsed.reply.trim() ? parsed.reply.trim() : 'I could not generate a reply right now.');
-    const response = jsonResponse({ type: 'answer', reply }, 200, corsHeaders);
-    // Save to cache (only for GET requests, 10-min TTL)
-    if (request.method === 'GET' && inMemoryCache) {
-      inMemoryCache.set(cacheKey, { data: { type: 'answer', reply }, ts: Date.now() });
-    }
-    return response;
+    const payload = { type: 'answer', reply };
+    // Cache only safe read-only answers (POST /ai/route is the normal path).
+    aiRouteCacheSet(routeCache, cacheKey, payload);
+    return jsonResponse(payload, 200, { ...corsHeaders, 'X-Cache': 'MISS' });
   }
 
   if (type === 'actions') {
@@ -1154,12 +1196,8 @@ async function handleAiRoute(request, env, body, corsHeaders, cache) {
       return jsonResponse({ type: 'answer', reply: reply || 'I could not plan that request.' }, 200, corsHeaders);
     }
 
-    const response = jsonResponse({ type: 'actions', reply, steps }, 200, corsHeaders);
-    // Save to cache (only for GET requests, 10-min TTL)
-    if (request.method === 'GET' && inMemoryCache) {
-      inMemoryCache.set(cacheKey, { data: { type: 'actions', reply, steps }, ts: Date.now() });
-    }
-    return response;
+    // Never cache actions/plans: they can trigger side effects.
+    return jsonResponse({ type: 'actions', reply, steps }, 200, corsHeaders);
   }
 
   // Plan type for multi-step workflows that need data gathering first
@@ -1191,12 +1229,8 @@ async function handleAiRoute(request, env, body, corsHeaders, cache) {
     return jsonResponse({ type: 'answer', reply: 'I could not plan that request.' }, 200, corsHeaders);
   }
 
-  const response = jsonResponse({ type: 'plan', steps, followUpPrompt }, 200, corsHeaders);
-  // Save to cache (only for GET requests, 10-min TTL)
-  if (request.method === 'GET' && inMemoryCache) {
-    inMemoryCache.set(cacheKey, { data: { type: 'plan', steps, followUpPrompt }, ts: Date.now() });
-  }
-  return response;
+  // Never cache actions/plans: they can trigger side effects.
+  return jsonResponse({ type: 'plan', steps, followUpPrompt }, 200, corsHeaders);
 }
 
 export default {
@@ -1260,7 +1294,7 @@ export default {
     }
 
     if (url.pathname === '/ai/route') {
-      return handleAiRoute(request, env, body, corsHeaders, env._cache);
+      return handleAiRoute(request, env, body, corsHeaders);
     }
 
     if (url.pathname === '/dodo/license/validate') {
@@ -1270,10 +1304,29 @@ export default {
         request.headers.get('x-pro-license-key') ||
         ''
       ).trim();
-      if (licenseKey.toUpperCase() === 'KASHI-CREATOR-2026') {
+      const licenseInstanceId = String(
+        body?.licenseKeyInstanceId ||
+        body?.license_key_instance_id ||
+        request.headers.get('x-pro-license-instance-id') ||
+        ''
+      ).trim();
+      if (!licenseKey) {
+        return jsonResponse({ valid: false, status: 'inactive', plan: 'free', error: 'Missing license key.' }, 400, corsHeaders);
+      }
+      // Creator access is a server-side secret only (never hardcoded in client/worker source).
+      const creatorKey = String(env?.PIXO_CREATOR_LICENSE_KEY || '').trim();
+      if (creatorKey && licenseKey.toUpperCase() === creatorKey.toUpperCase()) {
         return jsonResponse({ valid: true, status: 'active', plan: 'creator_lifetime' }, 200, corsHeaders);
       }
-      return jsonResponse({ valid: false, status: 'inactive', plan: 'free' }, 403, corsHeaders);
+      const licenseCheck = await validateProLicense(licenseKey, licenseInstanceId);
+      if (licenseCheck.valid) {
+        return jsonResponse({ valid: true, status: 'active', plan: 'pro' }, 200, corsHeaders);
+      }
+      return jsonResponse(
+        { valid: false, status: 'inactive', plan: 'free', error: licenseCheck.error || 'Invalid or inactive license key.' },
+        403,
+        corsHeaders
+      );
     }
 
     if (url.pathname === '/dodo/checkout') {

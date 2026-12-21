@@ -3215,6 +3215,600 @@ fn fit_window_to_work_area(window: &tauri::WebviewWindow, width: f64, height: f6
     }
 }
 
+/// Local, protocol-free pet simulation core (Phase 1).
+/// The tick is a deterministic state transition over serializable values; I/O is kept
+/// at the thin persistence/IPC boundary so the simulation is easy to unit-test.
+pub mod pet_state {
+    use serde::{Deserialize, Serialize};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tauri::Emitter;
+
+    pub const PET_STATE_VERSION: u8 = 1;
+    pub const TICK_INTERVAL_SECS: u64 = 3;
+    pub const TICK_CATCHUP_CAP_SECS: f32 = 30.0;
+    pub const INTERACTION_RECENT_SECS: u64 = 18;
+    const PERSIST_EVERY_TICKS: u64 = 5;
+
+    static PET_STATE_LOCK: Mutex<Option<PetState>> = Mutex::new(None);
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CircadianModifiers {
+        pub phase: String,
+        pub energy_drain_multiplier: f32,
+        pub focus_gain_multiplier: f32,
+        pub boredom_gain_multiplier: f32,
+        pub mood_bias: f32,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PetState {
+        pub version: u8,
+        pub energy: f32,
+        pub focus: f32,
+        pub mood: f32,
+        pub boredom: f32,
+        pub activity: String,
+        pub mood_label: String,
+        pub last_interaction_ms: u64,
+        pub last_session_ms: u64,
+        pub last_tick_ms: u64,
+        pub day_key: i64,
+        pub time_of_day: String,
+        pub circadian: CircadianModifiers,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct PetTickContext {
+        pub now_ms: u64,
+        pub hour: i32,
+        pub day_key: i64,
+        pub active_category: String,
+        pub agent_active: bool,
+    }
+
+    fn current_time_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn clamp_pct(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(0.0, 100.0)
+        } else {
+            50.0
+        }
+    }
+
+    fn is_known_activity(activity: &str) -> bool {
+        matches!(
+            activity,
+            "idle" | "engaged" | "resting" | "sleeping" | "bored" | "listening" | "coding" | "creating"
+        )
+    }
+
+    pub fn circadian_modifiers(hour: i32) -> CircadianModifiers {
+        let h = hour.rem_euclid(24);
+        let (phase, energy_drain_multiplier, focus_gain_multiplier, boredom_gain_multiplier, mood_bias) = match h {
+            5..=11 => ("morning", 0.88, 1.12, 0.90, 4.0),
+            12..=16 => ("afternoon", 1.0, 1.0, 1.0, 0.0),
+            17..=21 => ("evening", 1.04, 0.92, 0.95, -1.5),
+            _ => ("night", 1.18, 0.74, 0.85, -4.0),
+        };
+        CircadianModifiers {
+            phase: phase.to_string(),
+            energy_drain_multiplier,
+            focus_gain_multiplier,
+            boredom_gain_multiplier,
+            mood_bias,
+        }
+    }
+
+    pub fn default_state(now_ms: u64) -> PetState {
+        let circadian = circadian_modifiers(12);
+        PetState {
+            version: PET_STATE_VERSION,
+            energy: 78.0,
+            focus: 55.0,
+            mood: 65.0,
+            boredom: 12.0,
+            activity: "idle".to_string(),
+            mood_label: "content".to_string(),
+            last_interaction_ms: now_ms,
+            last_session_ms: now_ms,
+            last_tick_ms: now_ms,
+            day_key: 0,
+            time_of_day: circadian.phase.clone(),
+            circadian,
+        }
+    }
+
+    fn normalize_state(mut state: PetState, now_ms: u64) -> PetState {
+        state.version = PET_STATE_VERSION;
+        state.energy = clamp_pct(state.energy);
+        state.focus = clamp_pct(state.focus);
+        state.mood = clamp_pct(state.mood);
+        state.boredom = clamp_pct(state.boredom);
+        if state.last_interaction_ms == 0 {
+            state.last_interaction_ms = now_ms;
+        }
+        if state.last_session_ms == 0 {
+            state.last_session_ms = now_ms;
+        }
+        if state.last_tick_ms == 0 {
+            state.last_tick_ms = now_ms;
+        }
+        if !is_known_activity(&state.activity) {
+            state.activity = "idle".to_string();
+        }
+        if state.time_of_day.is_empty() {
+            state.time_of_day = "afternoon".to_string();
+        }
+        if state.mood_label.is_empty() {
+            state.mood_label = derive_mood_label(&state).to_string();
+        }
+        state
+    }
+
+    fn derive_mood_label(state: &PetState) -> &'static str {
+        if state.activity == "sleeping" {
+            return "sleepy";
+        }
+        if state.activity == "bored" || state.boredom >= 68.0 {
+            return "bored";
+        }
+        if state.energy >= 80.0 && state.focus >= 60.0 && state.mood >= 68.0 && state.boredom < 35.0 {
+            return "energized";
+        }
+        if state.mood >= 72.0 && state.energy >= 45.0 {
+            return "happy";
+        }
+        if state.mood >= 56.0 {
+            return "content";
+        }
+        if state.mood >= 40.0 {
+            return "calm";
+        }
+        if state.energy < 32.0 {
+            return "tired";
+        }
+        "weary"
+    }
+
+    /// Pure simulation step. Updates every 3s in the background timer, with elapsed
+    /// clamped so a suspended/laptop-sleep gap cannot spike or underflow the state.
+    pub fn run_tick(state: &PetState, context: &PetTickContext, elapsed_secs: f32) -> PetState {
+        let elapsed = if elapsed_secs.is_finite() {
+            elapsed_secs.clamp(0.0, TICK_CATCHUP_CAP_SECS)
+        } else {
+            0.0
+        };
+
+        let circadian = circadian_modifiers(context.hour);
+        let mut next = normalize_state(state.clone(), context.now_ms);
+        let was_sleeping = next.activity == "sleeping";
+
+        next.last_session_ms = context.now_ms;
+        next.last_tick_ms = context.now_ms;
+        next.day_key = context.day_key;
+        next.time_of_day = circadian.phase.clone();
+        next.circadian = circadian.clone();
+
+        let idle_seconds = context.now_ms.saturating_sub(next.last_interaction_ms) / 1000;
+        let interaction_recent =
+            next.last_interaction_ms > 0 && idle_seconds <= INTERACTION_RECENT_SECS;
+        let category = context.active_category.trim().to_lowercase();
+        let is_coding = category == "coding" || (context.agent_active && category != "design");
+        let is_creating = category == "design";
+        let is_listening = category == "listening";
+        let productive = is_coding || is_creating;
+
+        let low_energy = next.energy < 18.0;
+        let night_sleepy = circadian.phase == "night"
+            && !productive
+            && !interaction_recent
+            && idle_seconds >= 120;
+        let long_idle_sleepy = !productive
+            && !interaction_recent
+            && idle_seconds >= 1800
+            && next.energy < 35.0;
+        let critical_fatigue = next.energy <= 8.0 && !interaction_recent;
+        let stay_asleep = was_sleeping && next.energy < 30.0 && !interaction_recent;
+        let sleeping = critical_fatigue
+            || stay_asleep
+            || low_energy
+            || night_sleepy
+            || long_idle_sleepy;
+
+        let activity = if productive && !critical_fatigue && !stay_asleep {
+            if is_coding {
+                "coding"
+            } else {
+                "creating"
+            }
+        } else if interaction_recent {
+            "engaged"
+        } else if sleeping {
+            "sleeping"
+        } else if is_listening {
+            "listening"
+        } else if next.boredom >= 64.0 && idle_seconds >= 45 {
+            "bored"
+        } else if idle_seconds >= 150 && !productive {
+            "resting"
+        } else {
+            "idle"
+        };
+        next.activity = activity.to_string();
+
+        let energy_rate = match activity {
+            "sleeping" => 0.19,
+            "resting" => 0.075,
+            "engaged" => 0.02,
+            "listening" => -0.012,
+            "coding" => -0.045,
+            "creating" => -0.032,
+            "bored" => -0.018,
+            _ => -0.006,
+        };
+        let energy_delta = if energy_rate < 0.0 {
+            energy_rate * circadian.energy_drain_multiplier
+        } else {
+            energy_rate
+        };
+        next.energy = clamp_pct(next.energy + energy_delta * elapsed);
+
+        let focus_rate = match activity {
+            "sleeping" => -0.035,
+            "resting" => -0.018,
+            "engaged" => 0.01,
+            "listening" => 0.012,
+            "coding" => 0.085 * circadian.focus_gain_multiplier,
+            "creating" => 0.07 * circadian.focus_gain_multiplier,
+            "bored" => -0.03,
+            _ => -0.012,
+        };
+        next.focus = clamp_pct(next.focus + focus_rate * elapsed);
+
+        let boredom_rate = match activity {
+            "sleeping" => 0.004,
+            "resting" => 0.015,
+            "engaged" => -0.22,
+            "listening" => -0.065,
+            "coding" => -0.06,
+            "creating" => -0.055,
+            "bored" => 0.055,
+            _ => 0.03,
+        };
+        let boredom_delta = if boredom_rate > 0.0 {
+            boredom_rate * circadian.boredom_gain_multiplier
+        } else {
+            boredom_rate
+        };
+        next.boredom = clamp_pct(next.boredom + boredom_delta * elapsed);
+
+        let mut mood_target = 50.0
+            + (next.energy - 50.0) * 0.20
+            + (next.focus - 50.0) * 0.12
+            - next.boredom * 0.30
+            + circadian.mood_bias;
+        if activity == "listening" {
+            mood_target += 6.0;
+        }
+        if activity == "engaged" || interaction_recent {
+            mood_target += 8.0;
+        }
+        if activity == "sleeping" {
+            mood_target += 2.0;
+        }
+        let mood_target = clamp_pct(mood_target);
+        let mood_alpha = 1.0 - (-elapsed * 0.06).exp();
+        next.mood = clamp_pct(next.mood + (mood_target - next.mood) * mood_alpha);
+
+        next.mood_label = derive_mood_label(&next).to_string();
+        next
+    }
+
+    pub fn apply_interaction(state: &PetState, now_ms: u64) -> PetState {
+        let mut next = normalize_state(state.clone(), now_ms);
+        next.last_interaction_ms = now_ms;
+        next.energy = clamp_pct(next.energy + 1.5);
+        next.focus = clamp_pct(next.focus + 0.5);
+        next.mood = clamp_pct(next.mood + 4.0);
+        next.boredom = clamp_pct(next.boredom - 14.0);
+        if matches!(next.activity.as_str(), "idle" | "resting" | "sleeping" | "bored") {
+            next.activity = "engaged".to_string();
+        }
+        next.mood_label = derive_mood_label(&next).to_string();
+        next
+    }
+
+    fn pet_state_path() -> Option<PathBuf> {
+        crate::user_home_dir().map(|home| home.join(".pixo").join("pet_state.json"))
+    }
+
+    fn load_state_from_path(path: &Path, now_ms: u64) -> PetState {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(parsed) = serde_json::from_str::<PetState>(&raw) {
+                return normalize_state(parsed, now_ms);
+            }
+        }
+        default_state(now_ms)
+    }
+
+    fn save_state_to_path(path: &Path, state: &PetState) -> Result<(), String> {
+        let parent = path.parent().unwrap_or(path);
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create pet state directory: {}", e))?;
+        let json = serde_json::to_string_pretty(state)
+            .map_err(|e| format!("Could not serialize pet state: {}", e))?;
+
+        // Same-directory temp file + rename. On Windows, fall back to a backup swap
+        // if replacing an existing target fails.
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json.as_bytes())
+            .map_err(|e| format!("Could not write pet state temp file: {}", e))?;
+        if let Err(first_err) = fs::rename(&tmp, path) {
+            let backup = path.with_extension("json.bak");
+            let _ = fs::remove_file(&backup);
+            if path.exists() {
+                fs::rename(path, &backup).map_err(|e| {
+                    let _ = fs::remove_file(&tmp);
+                    format!("Could not stage pet state backup ({}): {}", first_err, e)
+                })?;
+            }
+            if let Err(e) = fs::rename(&tmp, path) {
+                let _ = fs::rename(&backup, path);
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Could not replace pet state: {}", e));
+            }
+            let _ = fs::remove_file(&backup);
+        }
+        Ok(())
+    }
+
+    fn ensure_state<'a>(guard: &'a mut Option<PetState>, now_ms: u64) -> &'a mut PetState {
+        guard.get_or_insert_with(|| match pet_state_path() {
+            Some(path) => load_state_from_path(&path, now_ms),
+            None => default_state(now_ms),
+        })
+    }
+
+    pub fn get_pet_state() -> PetState {
+        let now_ms = current_time_ms();
+        let mut guard = PET_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_state(&mut guard, now_ms).clone()
+    }
+
+    pub fn note_pet_interaction() -> PetState {
+        let now_ms = current_time_ms();
+        let mut guard = PET_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let next = {
+            let current = ensure_state(&mut guard, now_ms);
+            apply_interaction(current, now_ms)
+        };
+        if let Some(path) = pet_state_path() {
+            let _ = save_state_to_path(&path, &next);
+        }
+        *guard = Some(next.clone());
+        next
+    }
+
+    fn current_context(now_ms: u64) -> PetTickContext {
+        let clock = crate::local_clock_now();
+        let active_category = crate::active_window::poll_active_app().category;
+        let agent_active = crate::AGENT_STATE.load(Ordering::SeqCst) != 0;
+        PetTickContext {
+            now_ms,
+            hour: clock.hour,
+            day_key: clock.day_key,
+            active_category,
+            agent_active,
+        }
+    }
+
+    pub fn tick_pet_state(
+        context: &PetTickContext,
+        elapsed_secs: f32,
+        persist: bool,
+    ) -> PetState {
+        let mut guard = PET_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let next = {
+            let current = ensure_state(&mut guard, context.now_ms);
+            run_tick(current, context, elapsed_secs)
+        };
+        if persist {
+            if let Some(path) = pet_state_path() {
+                let _ = save_state_to_path(&path, &next);
+            }
+        }
+        *guard = Some(next.clone());
+        next
+    }
+
+    /// Lightweight 3-second timer separate from the 30-second routine scheduler.
+    /// Emits read-only `pixo://pet-state` snapshots; no network or LLM calls.
+    pub fn start_loop(app: tauri::AppHandle) {
+        let _ = std::thread::Builder::new()
+            .name("pixo-pet-state".to_string())
+            .spawn(move || {
+                let mut last = std::time::Instant::now();
+                let mut tick_count: u64 = 0;
+                loop {
+                    let elapsed = last.elapsed().as_secs_f32();
+                    last = std::time::Instant::now();
+                    let now_ms = current_time_ms();
+                    let context = current_context(now_ms);
+                    let persist = tick_count % PERSIST_EVERY_TICKS == 0;
+                    let next = tick_pet_state(&context, elapsed, persist);
+                    let _ = app.emit("pixo://pet-state", &next);
+                    tick_count = tick_count.wrapping_add(1);
+                    std::thread::sleep(Duration::from_secs(TICK_INTERVAL_SECS));
+                }
+            });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn ctx(now_ms: u64, hour: i32, category: &str) -> PetTickContext {
+            PetTickContext {
+                now_ms,
+                hour,
+                day_key: 20_000,
+                active_category: category.to_string(),
+                agent_active: false,
+            }
+        }
+
+        #[test]
+        fn circadian_phases_and_modifiers_cover_the_day() {
+            assert_eq!(circadian_modifiers(8).phase, "morning");
+            assert_eq!(circadian_modifiers(14).phase, "afternoon");
+            assert_eq!(circadian_modifiers(19).phase, "evening");
+            assert_eq!(circadian_modifiers(23).phase, "night");
+            assert_eq!(circadian_modifiers(-1).phase, "night");
+            let morning = circadian_modifiers(8);
+            let night = circadian_modifiers(23);
+            assert!(night.energy_drain_multiplier > morning.energy_drain_multiplier);
+            assert!(night.focus_gain_multiplier < morning.focus_gain_multiplier);
+            assert!(morning.mood_bias > night.mood_bias);
+        }
+
+        #[test]
+        fn coding_increases_focus_and_reduces_boredom() {
+            let now = 1_700_000_000_000;
+            let mut state = default_state(now);
+            state.energy = 80.0;
+            state.focus = 40.0;
+            state.boredom = 60.0;
+            state.last_interaction_ms = now - 120_000;
+            state.last_tick_ms = now - 3_000;
+            let next = run_tick(&state, &ctx(now, 14, "coding"), 10.0);
+            assert_eq!(next.activity, "coding");
+            assert!(next.focus > 40.0);
+            assert!(next.boredom < 60.0);
+            assert!(next.energy < 80.0);
+            assert_eq!(next.last_session_ms, now);
+            assert_eq!(next.day_key, 20_000);
+        }
+
+        #[test]
+        fn low_energy_sleeps_and_recovers() {
+            let now = 1_700_000_000_000;
+            let mut state = default_state(now);
+            state.energy = 10.0;
+            state.focus = 45.0;
+            state.boredom = 20.0;
+            state.last_interaction_ms = now - 300_000;
+            let next = run_tick(&state, &ctx(now, 14, "neutral"), 10.0);
+            assert_eq!(next.activity, "sleeping");
+            assert!(next.energy > 10.0);
+            assert_eq!(next.mood_label, "sleepy");
+        }
+
+        #[test]
+        fn recent_interaction_wakes_and_engages() {
+            let now = 1_700_000_000_000;
+            let mut state = default_state(now);
+            state.energy = 70.0;
+            state.boredom = 80.0;
+            state.activity = "sleeping".to_string();
+            state.last_interaction_ms = now - 1_000;
+            let next = run_tick(&state, &ctx(now, 14, "neutral"), 3.0);
+            assert_eq!(next.activity, "engaged");
+            assert!(next.boredom < 80.0);
+            assert_eq!(next.last_interaction_ms, now - 1_000);
+        }
+
+        #[test]
+        fn apply_interaction_updates_context_and_state() {
+            let now = 1_700_000_000_000;
+            let mut state = default_state(now);
+            state.energy = 40.0;
+            state.mood = 40.0;
+            state.boredom = 70.0;
+            state.activity = "sleeping".to_string();
+            let next = apply_interaction(&state, now + 5_000);
+            assert_eq!(next.last_interaction_ms, now + 5_000);
+            assert!(next.energy > 40.0);
+            assert!(next.mood > 40.0);
+            assert!(next.boredom < 70.0);
+            assert_eq!(next.activity, "engaged");
+        }
+
+        #[test]
+        fn run_tick_clamps_elapsed_and_values() {
+            let now = 1_700_000_000_000;
+            let mut state = default_state(now);
+            state.energy = 99.9;
+            state.focus = 99.9;
+            state.mood = 99.9;
+            state.boredom = 0.1;
+            let next = run_tick(&state, &ctx(now + 3_000, 12, "coding"), f32::INFINITY);
+            assert!(next.energy.is_finite());
+            assert!(next.focus.is_finite());
+            assert!(next.mood.is_finite());
+            assert!(next.boredom.is_finite());
+            assert!(next.energy >= 0.0 && next.energy <= 100.0);
+            assert!(next.focus >= 0.0 && next.focus <= 100.0);
+            assert!(next.mood >= 0.0 && next.mood <= 100.0);
+            assert!(next.boredom >= 0.0 && next.boredom <= 100.0);
+        }
+
+        #[test]
+        fn serialization_roundtrip_uses_camel_case() {
+            let now = 1_700_000_000_000;
+            let state = default_state(now);
+            let json = serde_json::to_string(&state).unwrap();
+            assert!(json.contains("\"lastInteractionMs\""));
+            assert!(json.contains("\"energyDrainMultiplier\""));
+            assert!(json.contains("\"timeOfDay\""));
+            let parsed: PetState = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, state);
+        }
+
+        #[test]
+        fn atomic_persistence_roundtrip_and_corrupt_fallback() {
+            let now = 1_700_000_000_000;
+            let dir = std::env::temp_dir().join(format!(
+                "pixo_pet_state_test_{}_{}",
+                std::process::id(),
+                current_time_ms()
+            ));
+            let path = dir.join("pet_state.json");
+
+            let mut state = default_state(now);
+            state.energy = 42.5;
+            state.boredom = 71.0;
+            state.activity = "bored".to_string();
+            state.last_interaction_ms = now - 90_000;
+            save_state_to_path(&path, &state).unwrap();
+
+            let loaded = load_state_from_path(&path, now);
+            assert!((loaded.energy - 42.5).abs() < 0.001);
+            assert!((loaded.boredom - 71.0).abs() < 0.001);
+            assert_eq!(loaded.activity, "bored");
+            assert_eq!(loaded.last_interaction_ms, now - 90_000);
+
+            fs::write(&path, "{ not valid json").unwrap();
+            let fallback = load_state_from_path(&path, now);
+            assert_eq!(fallback.version, PET_STATE_VERSION);
+            assert!((fallback.energy - 78.0).abs() < 0.001);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 /// Hosts Tauri command wrappers in a submodule so `#[tauri::command]` macro exports
 /// do not collide (E0255) with `pub` functions defined at the crate root.
 pub mod commands {
@@ -3694,6 +4288,16 @@ process.stdout.write(JSON.stringify({ status: 'ready', port: 47621 }) + '\n');
 
         super::start_mcp_server_loop(port)
     }
+
+    #[tauri::command]
+    pub fn get_pet_state() -> super::pet_state::PetState {
+        super::pet_state::get_pet_state()
+    }
+
+    #[tauri::command]
+    pub fn note_pet_interaction() -> super::pet_state::PetState {
+        super::pet_state::note_pet_interaction()
+    }
 }
 
 pub fn run() {
@@ -3821,6 +4425,9 @@ pub fn run() {
             // Start local routine scheduler (fires even when HUD is closed)
             start_routine_scheduler(app.handle().clone());
 
+            // Start local pet simulation timer (3s read-only snapshots, no network/LLM)
+            pet_state::start_loop(app.handle().clone());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -3867,6 +4474,8 @@ pub fn run() {
             commands::manage_routine,
             commands::run_routine_task,
             commands::check_scheduled_tasks,
+            commands::get_pet_state,
+            commands::note_pet_interaction,
             vitals_engine::get_system_vitals,
             eyedropper::pick_screen_color,
             content_search::search_file_contents

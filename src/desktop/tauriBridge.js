@@ -114,6 +114,35 @@ export function subscribeMediaStatus(handler) {
   };
 }
 
+/**
+ * Read-only snapshot of the Rust local pet simulation (`pet_state`).
+ * Returns null outside Tauri or if the IPC call fails.
+ */
+export async function getPetState() {
+  const invoke = getInvoke();
+  if (!invoke) return null;
+  try {
+    const state = await invoke('get_pet_state');
+    return state && typeof state === 'object' ? state : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reports a lightweight local interaction context (click, pill open, command submit)
+ * so the Rust simulation can refresh lastInteraction/energy/boredom without any LLM call.
+ */
+export function notePetInteraction() {
+  const invoke = getInvoke();
+  if (!invoke) return Promise.resolve(null);
+  try {
+    return Promise.resolve(invoke('note_pet_interaction')).catch(() => null);
+  } catch {
+    return Promise.resolve(null);
+  }
+}
+
 export async function getWorkArea() {
   const invoke = getInvoke();
   if (!invoke) {
@@ -837,6 +866,12 @@ export function subscribeTrayEvents(handlers = {}) {
   bind('tray:open-hud', handlers.onOpenHud);
   bind('tray:toggle-pause', handlers.onPause);
   bind('tray:open-settings', handlers.onSettings);
+  if (handlers.onRoutineDue) {
+    bind('pixo://routine-due', (event) => handlers.onRoutineDue(event?.payload ?? event));
+  }
+  if (handlers.onPetState) {
+    bind('pixo://pet-state', (event) => handlers.onPetState(event?.payload ?? event));
+  }
   bind('window:focus-changed', focusChangedBind);
   const displayBind = () => {
     try {
