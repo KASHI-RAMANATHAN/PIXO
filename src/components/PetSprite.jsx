@@ -27,6 +27,11 @@ export function PetSprite({
   facing = 1,
   focusHeadphones = false,
   speechText = '',
+  simActivity = '',
+  simEnergy = 100,
+  simFocus = 0,
+  simBoredom = 0,
+  simMoodLabel = '',
 }) {
   const [blinking, setBlinking] = useState(false);
   const [tick, setTick] = useState(0);
@@ -42,10 +47,18 @@ export function PetSprite({
 
   const safeType = SPRITES[petType] ? petType : 'bitbot';
   const sprite = SPRITES[safeType];
+  const simEnergyValue = Number.isFinite(Number(simEnergy)) ? Number(simEnergy) : 100;
+  const simFocusValue = Number.isFinite(Number(simFocus)) ? Number(simFocus) : 0;
+  const simBoredomValue = Number.isFinite(Number(simBoredom)) ? Number(simBoredom) : 0;
+  const isSimSleeping = simActivity === 'sleeping';
+  const isSimBored = simActivity === 'bored' || simBoredomValue >= 68;
+  const isSimFocused =
+    simActivity === 'coding' || simActivity === 'creating' || simActivity === 'listening' || simFocusValue >= 70;
+  const isSimTired = simEnergyValue < 28;
 
   // Organic periodic blink
   useEffect(() => {
-    if (state !== 'idle' && state !== 'listening') {
+    if (isSimSleeping || (state !== 'idle' && state !== 'listening')) {
       setBlinking(false);
       return;
     }
@@ -62,18 +75,22 @@ export function PetSprite({
     };
     schedule();
     return () => window.clearTimeout(timer);
-  }, [state, safeType]);
+  }, [state, safeType, isSimSleeping]);
 
   // Subtle retro pixel clock
   useEffect(() => {
-    const ms = state === 'executing' || state === 'coding' || state === 'thinking' || state === 'running' || state === 'editing' || state === 'review'
-      ? 110
-      : state === 'alert' || state === 'failed'
-        ? 150
-        : 260;
+    const ms = isSimSleeping
+      ? 520
+      : state === 'executing' || state === 'coding' || state === 'thinking' || state === 'running' || state === 'editing' || state === 'review'
+        ? 110
+        : state === 'alert' || state === 'failed'
+          ? 150
+          : isSimBored
+            ? 175
+            : 260;
     const id = window.setInterval(() => setTick((t) => (t + 1) % 12), ms);
     return () => window.clearInterval(id);
-  }, [state]);
+  }, [state, isSimSleeping, isSimBored]);
 
   const isListening = state === 'listening';
   const isCoding = state === 'coding';
@@ -119,6 +136,13 @@ export function PetSprite({
             : (tick % 4 < 2 ? 0 : -0.35);
 
   const leafLiftY = tick % 4 < 2 ? 0 : -0.65;
+  const simBobY = isSimSleeping
+    ? tick % 2 === 0 ? 0.12 : 0.18
+    : isSimBored
+      ? tick % 2 === 0 ? -0.6 : 0.1
+      : isSimFocused && tick % 3 === 0
+        ? -0.35
+        : 0;
   const alertBounce = tick % 2 === 0 ? 0 : -0.6;
   const clampedProgress = Math.max(8, Math.min(100, Math.round(progress || ((tick * 12) % 92) + 8)));
   const progressWidth = (clampedProgress / 100) * 10;
@@ -221,13 +245,14 @@ export function PetSprite({
 
   return (
     <svg
-      className="pet-pixel-svg"
+      className={`pet-pixel-svg${isSimSleeping ? ' pet-pixel-svg--sleeping' : ''}${isSimTired ? ' pet-pixel-svg--tired' : ''}${isSimFocused ? ' pet-pixel-svg--focused' : ''}`}
+      data-sim-activity={simActivity || undefined}
       width={size}
       height={size}
       viewBox="0 -2 16 18"
       shapeRendering="crispEdges"
       role="img"
-      aria-label={`${petName} (${sprite.name}, ${state})`}
+      aria-label={`${petName} (${sprite.name}, ${state}${simMoodLabel ? `, ${simMoodLabel}` : ''})`}
       style={{
         width: `${size}px`,
         height: `${size}px`,
@@ -241,7 +266,7 @@ export function PetSprite({
       )}
 
       {/* Main sprite body */}
-      <g transform={`translate(0, ${bodyBobY})`}>
+      <g transform={`translate(0, ${bodyBobY + simBobY})`}>
         {bodyRects}
         {eyeGlintRects}
         {leafRects}
@@ -332,6 +357,25 @@ export function PetSprite({
         <g transform="translate(2.5, 14.3)">
           <rect x="0" y="0" width="11" height="1.4" fill="#0A0A0B" stroke="#242429" strokeWidth="0.25" />
           <rect x="0.5" y="0.35" width={progressWidth} height="0.7" fill="#B8FF3B" />
+        </g>
+      )}
+
+      {/* Local simulation reactions: sleepy Zzz / bored fidget dots (0 tokens) */}
+      {isSimSleeping && (
+        <g className="pet-sim-zzz">
+          <rect x="11.8" y="0.8" width="2.4" height="0.55" fill="#F4F4F0" opacity="0.9" />
+          <rect x="13.6" y="1.35" width="0.6" height="0.7" fill="#F4F4F0" opacity="0.9" />
+          <rect x="11.8" y="2.05" width="2.4" height="0.55" fill="#F4F4F0" opacity="0.9" />
+          <rect x="9.8" y="-1.4" width="1.8" height="0.45" fill="#B8FF3B" opacity="0.8" />
+          <rect x="11.0" y="-0.95" width="0.5" height="0.5" fill="#B8FF3B" opacity="0.8" />
+          <rect x="9.8" y="-0.5" width="1.8" height="0.45" fill="#B8FF3B" opacity="0.8" />
+        </g>
+      )}
+      {isSimBored && (
+        <g className="pet-sim-bored-dots">
+          <rect x="12.2" y="0.2" width="0.8" height="0.8" fill="#FFBE3D" />
+          <rect x="13.6" y="-0.4" width="0.8" height="0.8" fill="#FFBE3D" opacity="0.75" />
+          <rect x="14.8" y="-1.0" width="0.8" height="0.8" fill="#FFBE3D" opacity="0.5" />
         </g>
       )}
 

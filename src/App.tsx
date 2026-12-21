@@ -82,6 +82,7 @@ import {
   getStaticSuggestion,
 } from './utils/proactiveBus';
 import { subscribeDownloadsWatchdog } from './utils/downloadsWatchdog';
+import { getPetSimStatus, normalizePetSimState } from './utils/petSimView';
 import { pickScreenColor } from './utils/screenEyedropper';
 import { searchFileContents } from './utils/contentSearch';
 import {
@@ -101,6 +102,7 @@ import {
   loadTokenUsageState,
   loadUsageState,
   recordTokens,
+  revalidateProLicense,
   saveByokState,
 } from './state/usageStore';
 import { inspectClipboard } from './desktop/clipboardWatcher';
@@ -138,9 +140,11 @@ import {
   getDefaultProjectsDir,
   getExeFilename,
   getMediaStatus,
+  getPetState,
   getWorkArea,
   isTauriEnv,
   launchWorkspace,
+  notePetInteraction,
   openInVscode,
   openPathViaOpener,
   openTextInEditor,
@@ -309,6 +313,28 @@ interface MediaStatus {
   title: string;
 }
 
+interface PetSimState {
+  version: number;
+  energy: number;
+  focus: number;
+  mood: number;
+  boredom: number;
+  activity: string;
+  moodLabel: string;
+  lastInteractionMs: number;
+  lastSessionMs: number;
+  lastTickMs: number;
+  dayKey: number;
+  timeOfDay: string;
+  circadian: {
+    phase: string;
+    energyDrainMultiplier: number;
+    focusGainMultiplier: number;
+    boredomGainMultiplier: number;
+    moodBias: number;
+  };
+}
+
 interface TrayHandlers {
   onToggleHud?: () => void;
   onOpenHud?: () => void;
@@ -316,6 +342,8 @@ interface TrayHandlers {
   onSettings?: () => void;
   onWindowFocusChanged?: (focused: boolean) => void;
   onDisplayMetricsChanged?: () => void;
+  onRoutineDue?: (payload: any) => void;
+  onPetState?: (state: unknown) => void;
 }
 
 interface XpState {
@@ -513,6 +541,7 @@ export default function App() {
     hasBattery: boolean;
     mood: string;
   } | null>(null);
+  const [petSim, setPetSim] = useState<PetSimState | null>(null);
   const [downloadNotice, setDownloadNotice] = useState<{
     path: string;
     name: string;
@@ -661,6 +690,10 @@ export default function App() {
   useEffect(() => {
     let mounted = true;
     const init = async () => {
+      void getPetState().then((state) => {
+        const normalized = normalizePetSimState(state);
+        if (mounted && normalized) setPetSim(normalized as PetSimState);
+      });
       if (isTauri) {
         const exeName = await getExeFilename();
         if (mounted && exeName) {
@@ -755,6 +788,10 @@ export default function App() {
       onDisplayMetricsChanged: () => {
         void reclampToWorkArea();
       },
+      onPetState: (state: unknown) => {
+        const normalized = normalizePetSimState(state);
+        if (normalized) setPetSim(normalized as PetSimState);
+      },
     });
 
     // Listen for coding-agent state changes from external IDE/CLI hooks
@@ -804,6 +841,62 @@ export default function App() {
       soundSynth.stopAllAmbient();
     };
   }, [isTauri]);
+
+  const handleRoutineDue = useCallback(
+    async (payload: { tasks?: Array<{ id?: string; name?: string; prompt?: string }> } | Array<{ id?: string; name?: string; prompt?: string }>) => {
+      const tasks = Array.isArray(payload) ? payload : Array.isArray(payload?.tasks) ? payload.tasks : [];
+      for (const task of tasks) {
+        const name = String(task?.name || 'Routine');
+        const prompt = String(task?.prompt || '').trim();
+        if (!prompt) continue;
+        try {
+          const route = await runAiRoute({
+            prompt,
+            context: '',
+            petName: petConfig.petName,
+            vibe: petConfig.vibe,
+          });
+          const reply = String(route?.reply || 'Routine completed.').trim() || 'Routine completed.';
+          setStash((cur) =>
+            addStructuredStashLog(cur, {
+              task: `Routine: ${name}`,
+              status: 'completed',
+              time: Date.now(),
+              outputSnippet: reply.slice(0, 1200),
+            }) as StashItem[]
+          );
+          flashSuccess('default', { message: reply.slice(0, 100) }, { badge: 'ROUTINE', ms: 5000 });
+        } catch (err: any) {
+          const msg = err instanceof Error && err.message ? err.message : 'Routine failed.';
+          setStash((cur) =>
+            addStructuredStashLog(cur, {
+              task: `Routine: ${name}`,
+              status: 'failed',
+              time: Date.now(),
+              outputSnippet: msg.slice(0, 1200),
+            }) as StashItem[]
+          );
+          say('error', { message: msg }, { badge: 'ROUTINE' });
+        }
+      }
+    },
+    [petConfig.petName, petConfig.vibe, flashSuccess, say]
+  );
+
+  useEffect(() => {
+    if (!isTauri) return;
+    const unsub = subscribeTrayEvents({
+      onRoutineDue: (payload: any) => {
+        void handleRoutineDue(payload);
+      },
+    });
+    return unsub;
+  }, [isTauri, handleRoutineDue]);
+
+  // Opening the Command Pill counts as a local pet interaction (0 tokens)
+  useEffect(() => {
+    if (pillOpen) void notePetInteraction();
+  }, [pillOpen]);
 
   // Focus countdown uses a wall-clock deadline (drift/suspend/clock-change safe).
   useEffect(() => {
@@ -2112,6 +2205,18 @@ export default function App() {
     soundSynth.playClick();
   }, []);
 
+  // Revalidate Pro entitlement in the background (renews 7-day offline grace when online).
+  useEffect(() => {
+    if (!isTauri || typeof navigator === 'undefined' || !navigator.onLine) return;
+    let active = true;
+    void revalidateProLicense().then((next) => {
+      if (active && next) setProState(next as ProState);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isTauri]);
+
   const handleSaveByok = useCallback((apiKey: string, provider?: 'gemini' | 'openrouter' | 'groq') => {
     const saved = saveByokState(apiKey, provider) as ByokState;
     setByokState(saved);
@@ -2560,6 +2665,7 @@ export default function App() {
 
   // === GEN Z ACTION 2: LOCKED IN (focus timer + brown noise + headphones) ===
   const handleToggleLockedIn = useCallback(() => {
+    void notePetInteraction();
     soundSynth.playClick();
     if (focusActive) {
       focusClockRef.current.stop();
@@ -2945,6 +3051,7 @@ export default function App() {
       e.preventDefault();
       const q = command.trim();
       if (!q) return;
+      void notePetInteraction();
       setCommand('');
 
       // Tokenize and execute fast 0-token commands immediately
@@ -3493,6 +3600,7 @@ export default function App() {
   const handleActorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    void notePetInteraction();
     const sim = simRef.current;
     if (!sim) return;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -3564,6 +3672,7 @@ export default function App() {
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDropActive(false);
+    void notePetInteraction();
     const imgFile = isImageDropEvent(e.dataTransfer);
     if (imgFile) {
       await handleCompressImage(imgFile);
@@ -3643,11 +3752,13 @@ export default function App() {
   });
   const hintLeft = clampBubbleX({ petX: pose.x, bubbleWidth: 270, viewportWidth: viewport.width });
 
+  const petSimStatus = getPetSimStatus(petSim);
   const actorClasses = [
     'dp-actor',
     dropActive ? 'dp-actor--drop' : '',
     petState === 'listening' ? 'dp-actor--listening' : '',
     petState === 'alert' ? 'dp-actor--alert' : '',
+    petSimStatus ? petSimStatus.actorClass : '',
   ].filter(Boolean).join(' ');
 
   if (!isTauri && viewMode === 'landing') {
@@ -3976,7 +4087,11 @@ export default function App() {
         className={actorClasses}
         role="button"
         tabIndex={0}
-        aria-label={`Open ${petConfig.petName}`}
+        aria-label={
+          petSimStatus
+            ? `Open ${petConfig.petName} (${petSimStatus.label}, energy ${petSimStatus.energy}%)`
+            : `Open ${petConfig.petName}`
+        }
         style={{
           left: `${actorLeft}px`,
           top: `${actorTop}px`,
@@ -4003,6 +4118,11 @@ export default function App() {
           facing={pose.facing}
           focusHeadphones={focusActive}
           speechText={agentSayText}
+          simActivity={petSimStatus?.activity || ''}
+          simEnergy={petSim?.energy ?? 100}
+          simFocus={petSim?.focus ?? 0}
+          simBoredom={petSim?.boredom ?? 0}
+          simMoodLabel={petSim?.moodLabel || ''}
         />
         <VitalsMoodOverlay mood={vitals?.mood} petState={petState} vitals={vitals} />
         <DeskProps
@@ -4010,6 +4130,16 @@ export default function App() {
           equippedPropIds={xpState.equippedPropIds}
           onAirApp={onAirApp}
         />
+        {petSimStatus && (
+          <span
+            className={`dp-sim-chip dp-sim-chip--${petSimStatus.tone}`}
+            title={petSimStatus.title}
+            aria-hidden="true"
+          >
+            <span className="dp-sim-chip-dot" />
+            {petSimStatus.chip}
+          </span>
+        )}
         <span className="dp-nametag">{petConfig.petName}</span>
       </div>
 

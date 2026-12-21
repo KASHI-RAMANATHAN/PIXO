@@ -13,6 +13,7 @@ export const FREE_DAILY_TOKEN_LIMIT = 25000;
 export const FREE_MAX_INPUT_CHARS = 1500;
 export const FREE_MAX_SCREEN_CHARS = 6000;
 export const PRO_MAX_SCREEN_CHARS = 12000;
+export const PRO_OFFLINE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 export const ALL_SHELL_IDS = ['bitbot', 'mochicat', 'sprout', 'kurobear'];
 export const ALL_VIBE_IDS = ['bestie', 'hype', 'silent'];
 const DODO_VALIDATE_URL = 'https://live.dodopayments.com/licenses/validate';
@@ -249,24 +250,46 @@ export function capScreenInput(rawText, isUnlimited = false) {
 
 export function loadProState() {
   const stored = safeReadJson(PRO_STORAGE_KEY);
+  const emptyState = {
+    active: false,
+    isPro: false,
+    tier: '',
+    mode: '',
+    plan: '',
+    licenseKey: '',
+    licenseKeyInstanceId: '',
+    keyMasked: '',
+    activatedAt: '',
+    lastValidatedAt: '',
+    graceUntil: 0,
+    graceExpired: false,
+    unlockedShells: [],
+    unlockedVibes: [],
+  };
   if (!stored || !stored.active) {
-    return {
-      active: false,
-      isPro: false,
-      tier: '',
-      mode: '',
-      plan: '',
-      licenseKey: '',
-      licenseKeyInstanceId: '',
-      keyMasked: '',
-      activatedAt: '',
-      unlockedShells: [],
-      unlockedVibes: [],
-    };
+    return emptyState;
   }
   const licenseKey = typeof stored.licenseKey === 'string' ? stored.licenseKey : '';
   const licenseKeyInstanceId =
     typeof stored.licenseKeyInstanceId === 'string' ? stored.licenseKeyInstanceId : '';
+  const lastValidatedAt =
+    typeof stored.lastValidatedAt === 'string' && stored.lastValidatedAt
+      ? stored.lastValidatedAt
+      : typeof stored.activatedAt === 'string'
+        ? stored.activatedAt
+        : '';
+  const validatedMs = Date.parse(lastValidatedAt);
+  const storedGraceUntil = Number(stored.graceUntil);
+  const graceUntil =
+    Number.isFinite(storedGraceUntil) && storedGraceUntil > 0
+      ? storedGraceUntil
+      : Number.isFinite(validatedMs)
+        ? validatedMs + PRO_OFFLINE_GRACE_MS
+        : Date.now() + PRO_OFFLINE_GRACE_MS;
+  if (Date.now() > graceUntil) {
+    // Offline grace (7 days from last successful validation) expired — fail closed.
+    return { ...emptyState, licenseKey, licenseKeyInstanceId, graceExpired: true };
+  }
   return {
     active: true,
     isPro: true,
@@ -277,6 +300,9 @@ export function loadProState() {
     licenseKeyInstanceId,
     keyMasked: typeof stored.keyMasked === 'string' ? stored.keyMasked : '',
     activatedAt: typeof stored.activatedAt === 'string' ? stored.activatedAt : '',
+    lastValidatedAt,
+    graceUntil,
+    graceExpired: false,
     unlockedShells: Array.isArray(stored.unlockedShells) ? stored.unlockedShells : [...ALL_SHELL_IDS],
     unlockedVibes: Array.isArray(stored.unlockedVibes) ? stored.unlockedVibes : [...ALL_VIBE_IDS],
   };
@@ -284,7 +310,7 @@ export function loadProState() {
 
 export function getProLicenseKey() {
   const pro = loadProState();
-  return pro.active ? pro.licenseKey || '' : '';
+  return pro.active ? pro.licenseKey : '';
 }
 
 export function getProLicenseInstanceId() {
@@ -308,6 +334,7 @@ function saveProUnlock(mode, rawKey, instanceId = '', plan = '') {
       // ignore storage quota errors
     }
   }
+  const now = Date.now();
   const payload = {
     active: true,
     isPro: true,
@@ -317,7 +344,9 @@ function saveProUnlock(mode, rawKey, instanceId = '', plan = '') {
     licenseKey: cleanKey,
     licenseKeyInstanceId: cleanInstanceId,
     keyMasked: maskLicenseKey(cleanKey),
-    activatedAt: new Date().toISOString(),
+    activatedAt: new Date(now).toISOString(),
+    lastValidatedAt: new Date(now).toISOString(),
+    graceUntil: now + PRO_OFFLINE_GRACE_MS,
     unlockedShells: [...ALL_SHELL_IDS],
     unlockedVibes: [...ALL_VIBE_IDS],
   };
@@ -354,7 +383,9 @@ export async function activateProLicense(rawKey, instanceOrId = '') {
     return { ok: false, error: 'Enter a license key first.' };
   }
 
-  // No hardcoded bypass keys live in the client. License validation runs through Dodo.
+  // No hardcoded bypass keys: every license must be validated by Dodo Payments
+  // (creators use a server-side secret configured in the Worker, never in the client).
+
   const storedInstance = getProLicenseInstanceId();
   const candidateInstance =
     typeof instanceOrId === 'string' && /^lki_/i.test(instanceOrId.trim())
@@ -385,7 +416,7 @@ export async function activateProLicense(rawKey, instanceOrId = '') {
           : typeof data?.error === 'string' && data.error.trim()
             ? data.error.trim()
             : 'Dodo Payments could not validate that license key.';
-      return { ok: false, error: apiError };
+      return { ok: false, invalid: true, error: apiError };
     }
 
     const resolvedInstanceId =
@@ -399,11 +430,49 @@ export async function activateProLicense(rawKey, instanceOrId = '') {
       message: 'Active Pro Pass unlocked via Dodo Payments! Fuel caps removed, all shells & vibes active.',
     };
   } catch {
+    // Offline grace: if Dodo is unreachable, a previously validated license keeps
+    // working for 7 days from its last successful validation.
+    const stored = safeReadJson(PRO_STORAGE_KEY);
+    const sameKey = Boolean(stored?.active && String(stored.licenseKey || '').trim() === licenseKey);
+    const lastValidated = Date.parse(String(stored?.lastValidatedAt || stored?.activatedAt || ''));
+    const storedGraceUntil = Number(stored?.graceUntil);
+    const graceUntil =
+      Number.isFinite(storedGraceUntil) && storedGraceUntil > 0
+        ? storedGraceUntil
+        : Number.isFinite(lastValidated)
+          ? lastValidated + PRO_OFFLINE_GRACE_MS
+          : 0;
+    if (sameKey && graceUntil > Date.now()) {
+      const pro = loadProState();
+      return {
+        ok: true,
+        offline: true,
+        pro,
+        message: 'Dodo Payments is unreachable — continuing on your 7-day offline grace period.',
+      };
+    }
     return {
       ok: false,
       error: 'Could not reach Dodo Payments. Check your connection and try again.',
     };
   }
+}
+
+/**
+ * Background revalidation (called on app start when online).
+ * Renews the 7-day offline grace on success, clears the license when Dodo says invalid,
+ * and leaves the stored grace untouched on network failures.
+ */
+export async function revalidateProLicense() {
+  const stored = safeReadJson(PRO_STORAGE_KEY);
+  const licenseKey = typeof stored?.licenseKey === 'string' ? stored.licenseKey.trim() : '';
+  if (!stored?.active || !licenseKey) return loadProState();
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return loadProState();
+  const res = await activateProLicense(licenseKey, stored.licenseKeyInstanceId || '');
+  if (!res.ok && res.invalid) {
+    clearProState();
+  }
+  return loadProState();
 }
 
 // === Optional Power User (BYOK) Key Storage (localStorage only) ===
