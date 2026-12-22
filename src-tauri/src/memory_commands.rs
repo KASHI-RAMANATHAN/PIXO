@@ -7,7 +7,7 @@ use crate::memory::{
     Fact, Episode, ToolOutcome, MemoryExport, RankedHit, remember_fact, maybe_replace_fact,
     log_episode, record_tool_outcome, search_memory, list_facts, list_episodes, list_outcomes,
     delete_fact, delete_episode, delete_outcome, export_memory, clear_all_memory, open_memory,
-    memory_path, init_schema,
+    memory_path,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -17,7 +17,7 @@ use std::sync::Mutex as SyncMutex;
 // Shared app state: a lazily-opened memory DB handle kept for the process lifetime.
 // ---------------------------------------------------------------------------
 
-pub struct MemoryState(pub SyncMutex<Option<crate::memory::sqlite::Connection>>);
+pub struct MemoryState(pub SyncMutex<Option<crate::memory::Db>>);
 
 impl MemoryState {
     pub fn new() -> Self {
@@ -25,21 +25,25 @@ impl MemoryState {
     }
 }
 
-/// Lazily opens (or re-opens) the memory DB and stores it in app state.
+/// Opens the memory DB and runs the command closure.
 fn with_memory<T, F: Fn(&crate::memory::sqlite::Connection) -> Result<T, String>>(
-    state: &MemoryState,
+    _state: &MemoryState,
     f: F,
 ) -> Result<T, String> {
-    let mut guard = state.0.lock().map_err(|e| format!("memory lock: {e}"))?;
-    let conn = match *guard {
-        Some(ref c) => c.clone(),
-        None => {
-            let c = open_memory()?;
-            *guard = Some(c.clone());
-            c
-        }
-    };
-    f(&conn)
+    let db = open_memory()?;
+    db.with(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_state_holds_none_before_open() {
+        let state = MemoryState::new();
+        let guard = state.0.lock().unwrap();
+        assert!(guard.is_none());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -233,13 +237,11 @@ pub fn auto_extract_fact_from_action(
     // ---- "open <app>" → app preference fact ----
     if tool.eq_ignore_ascii_case("open") || tool.eq_ignore_ascii_case("launch") {
         let lowered = q.to_lowercase();
-        // Match known app aliases (mirror the frontend launcher registry shape).
         let alias = resolve_app_alias_from_query(&lowered);
         if let Some(exe) = alias {
             let text = format!("prefers to open {lowered} via {exe}");
             return Some(("app".into(), lowered.clone(), exe, text, 60, 70));
         }
-        // Match a file path / filename → file fact
         if lowered.contains('.') && looks_like_path_or_file(&lowered) {
             let stem = file_stem_from_query(&lowered);
             let text = format!("commonly opens {stem}");
@@ -251,7 +253,6 @@ pub fn auto_extract_fact_from_action(
     if tool.eq_ignore_ascii_case("find") || tool.eq_ignore_ascii_case("search") {
         if !a.is_empty() {
             let text = format!("found results for \"{q}\"");
-            // Encode a short result hint in the value so it can be boosted later.
             let hint = if a.len() > 60 { &a[..60] } else { a };
             return Some(("search".into(), q.to_lowercase(), hint.to_string(), text, 40, 55));
         }
@@ -261,8 +262,6 @@ pub fn auto_extract_fact_from_action(
 }
 
 fn resolve_app_alias_from_query(lowered: &str) -> Option<String> {
-    // Keep this in sync with the frontend launcherRegistry.json appAliases.
-    // Keep it small and deterministic; the real registry lives in the frontend.
     let known: &[(&str, &str)] = &[
         ("code", "code"),
         ("vscode", "code"),
@@ -270,7 +269,7 @@ fn resolve_app_alias_from_query(lowered: &str) -> Option<String> {
         ("cursor", "cursor"),
         ("notepad", "notepad"),
         ("textedit", "textedit"),
-        ("terminal", "wt.exe"), // Windows Terminal; macOS/Linux handled elsewhere
+        ("terminal", "wt.exe"),
         ("powershell", "pwsh"),
         ("pwsh", "pwsh"),
         ("cmd", "cmd.exe"),
@@ -287,13 +286,12 @@ fn resolve_app_alias_from_query(lowered: &str) -> Option<String> {
         ("explorer", "explorer.exe"),
     ];
     let lower = lowered.trim().trim_start_matches('/').trim();
-    for (alias, exe) in known {
+    for &(alias, exe) in known {
         if lower == alias || lower.starts_with(&format!("{alias} ")) {
             return Some(exe.to_string());
         }
     }
-    // Levenshtein-1 fuzzy on short aliases
-    for (alias, exe) in known {
+    for &(alias, exe) in known {
         if alias.len() >= lower.len() - 1 && alias.len() <= lower.len() + 1 {
             if levenshtein(lowered, alias) <= 1 {
                 return Some(exe.to_string());
@@ -307,7 +305,7 @@ fn looks_like_path_or_file(s: &str) -> bool {
     let lower = s.to_lowercase();
     lower.contains('.')
         || lower.starts_with("~/")
-        || lower.starts_with("/")
+        || lower.starts_with('/')
         || lower.contains('\\')
         || lower.contains(":\\")
 }
@@ -370,13 +368,13 @@ pub fn log_successful_action(
     ms: u64,
 ) -> Result<(Episode, ToolOutcome), String> {
     let db = open_memory()?;
-    let ep = log_episode(db, tool, query, "", answer, ok, ms)?;
-    let out = record_tool_outcome(db, tool, query, answer, ok)?;
+    let ep = db.with(|conn| log_episode(conn, tool, query, "", answer, ok, ms))?;
+    let out = db.with(|conn| record_tool_outcome(conn, tool, query, answer, ok))?;
     // Auto-extract a fact if the rules fire.
     if let Some((kind, slot, value, text, imp, conf)) =
         auto_extract_fact_from_action(tool, query, answer, ok)
     {
-        let _ = maybe_replace_fact(db, &kind, &slot, &value, &text, imp, conf);
+        let _ = db.with(|conn| maybe_replace_fact(conn, &kind, &slot, &value, &text, imp, conf));
     }
     Ok((ep, out))
 }
@@ -396,16 +394,11 @@ pub fn log_successful_action(
 /// The output is a plain string the caller can prepend to its prompt.
 pub fn build_memory_blob(query: &str, limit: usize) -> Result<String, String> {
     let db = open_memory()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-
     let mut parts: Vec<String> = Vec::new();
 
     // --- Relevant facts via FTS5 ---
     if !query.is_empty() {
-        if let Ok(hits) = search_memory(&db, query, limit) {
+        if let Ok(hits) = db.with(|conn| search_memory(conn, query, limit)) {
             let facts: Vec<&RankedHit> = hits.iter().filter(|h| h.kind == "fact").collect();
             if !facts.is_empty() {
                 parts.push("## MEMORY: facts".into());
@@ -423,7 +416,7 @@ pub fn build_memory_blob(query: &str, limit: usize) -> Result<String, String> {
     }
 
     // --- Recent successful episodes ---
-    if let Ok(episodes) = list_episodes(&db, 40) {
+    if let Ok(episodes) = db.with(|conn| list_episodes(conn, 40)) {
         let recent: Vec<&Episode> =
             episodes.iter().filter(|e| e.ok).take(limit).collect();
         if !recent.is_empty() {
@@ -440,7 +433,7 @@ pub fn build_memory_blob(query: &str, limit: usize) -> Result<String, String> {
     }
 
     // --- Successful tool outcomes (alias / open resolution history) ---
-    if let Ok(outcomes) = list_outcomes(&db, 40) {
+    if let Ok(outcomes) = db.with(|conn| list_outcomes(conn, 40)) {
         let good: Vec<&ToolOutcome> =
             outcomes.iter().filter(|o| o.successful).take(limit).collect();
         if !good.is_empty() {
@@ -469,7 +462,7 @@ pub fn build_memory_prompt(query: &str, limit: usize) -> Result<String, String> 
     if query.is_empty() {
         return Ok(String::new());
     }
-    let hits = search_memory(&db, query, limit)?;
+    let hits = db.with(|conn| search_memory(conn, query, limit))?;
     let facts: Vec<&RankedHit> = hits.iter().filter(|h| h.kind == "fact").collect();
     if facts.is_empty() {
         return Ok(String::new());

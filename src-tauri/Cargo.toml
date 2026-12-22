@@ -4,8 +4,11 @@ version = "0.1.0"
 description = "PIXO — local memory and desktop overlay"
 edition = "2021"
 
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
-tauri = "2"
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-opener = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
@@ -20,10 +23,19 @@ regex = "1"
 walkdir = "2"
 rayon = "1"
 rand = "0.8"
-times = "0.3"
-encode_csv = { version = "0.0.8", optional = true }
-xcap = { version = "1", optional = true }
+xcap = { version = "0.11", optional = true }
 dirs = "6"
+sysinfo = "0.33"
+notify = "7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Threading",
+  "Win32_System_Power",
+  "Win32_Storage_FileSystem",
+] }
 
 [features]
 default = ["xcap"]
