@@ -28,8 +28,8 @@ export function tokenizeCommand(rawInput) {
 
   // Check for fast 0-token commands first
   const lower = trimmed.toLowerCase();
-  if (FAST_COMMANDS.has(trimmed)) {
-    return { verb: 'fast', args: trimmed, normalized: trimmed };
+  if (FAST_COMMANDS.has(lower)) {
+    return { verb: 'fast', args: lower, normalized: lower };
   }
 
   // Tokenize into verb + args based on first space
@@ -80,6 +80,14 @@ export async function executeFastCommand(token) {
       return { executed: true, type: 'locked_in' };
     }
     return { executed: false };
+  }
+
+  // Check compound notepad/editor prompts before generic open -> find_file fallback.
+  if (token.verb === 'open' || token.verb === 'write' || token.verb === 'draft' || token.verb === 'create') {
+    const notepadRoute = matchNotepadCommand(token.normalized);
+    if (notepadRoute) {
+      return { executed: true, type: 'notepad_to_ai', route: notepadRoute };
+    }
   }
 
   // open <app/site/file> - resolve aliases or fall back to file search

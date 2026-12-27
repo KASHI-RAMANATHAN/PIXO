@@ -1238,3 +1238,124 @@ export async function collapseWindow() {
     return { ok: false, simulated: false, error: String(err || 'Could not collapse window.') };
   }
 }
+
+/**
+ * Queries all connected OS monitors (physical coordinates + work areas + DPI scale).
+ */
+export async function getAllMonitors() {
+  const invoke = getInvoke();
+  if (!invoke) {
+    const w = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const h = typeof window !== 'undefined' ? window.innerHeight : 720;
+    const scale = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    return [
+      {
+        name: 'browser-preview',
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+        workX: 0,
+        workY: 0,
+        workWidth: w,
+        workHeight: h,
+        scaleFactor: scale,
+        isPrimary: true,
+      },
+    ];
+  }
+  try {
+    const list = await invoke('get_all_monitors');
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Reads the Tauri window outer bounds in physical desktop coordinates.
+ */
+export async function getWindowOuterPos() {
+  const invoke = getInvoke();
+  if (!invoke) return null;
+  try {
+    const res = await invoke('get_window_outer_pos');
+    if (res && typeof res.x === 'number' && typeof res.y === 'number') {
+      return res;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Moves the native pet window directly to physical coordinates (clamped only to virtual desktop).
+ */
+export async function movePetWindow(x, y) {
+  const invoke = getInvoke();
+  if (!invoke) return { ok: true, simulated: true, x, y };
+  try {
+    const res = await invoke('move_pet_window', { x: Math.round(x), y: Math.round(y) });
+    return { ok: true, simulated: false, ...res };
+  } catch (err) {
+    return { ok: false, simulated: false, error: String(err || 'Could not move window.') };
+  }
+}
+
+/**
+ * Begins a native OS-cursor-tracked drag session using physical coordinates.
+ */
+export async function beginPetDrag() {
+  const invoke = getInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke('begin_pet_drag');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Updates an active native OS-cursor-tracked drag session across all monitors.
+ */
+export async function updatePetDrag() {
+  const invoke = getInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke('update_pet_drag');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ends an active native drag session and persists the collapsed window position.
+ */
+export async function endPetDrag() {
+  const invoke = getInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke('end_pet_drag');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns whether PIXO is currently hidden due to a full-screen foreground app.
+ */
+export async function getFullscreenStatus() {
+  const invoke = getInvoke();
+  if (!invoke) return { active: false, hiddenByFullscreen: false };
+  try {
+    const res = await invoke('get_fullscreen_status');
+    return {
+      active: Boolean(res?.active),
+      hiddenByFullscreen: Boolean(res?.hiddenByFullscreen),
+    };
+  } catch {
+    return { active: false, hiddenByFullscreen: false };
+  }
+}
+

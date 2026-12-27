@@ -8,6 +8,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { extractArticleFromInput, isPublicHttpUrl } from './src/utils/pageSummarizer.js';
+import { AI_POLICY, buildSchemaRepairPrompt, validateRouteSchema } from './src/shared/aiPolicy.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -408,6 +409,12 @@ async function startServer() {
 
     try {
       let rawOutput = '';
+      let usageMeta: {
+        totalTokens: number;
+        inputTokens: number;
+        outputTokens: number;
+        thoughtTokens: number;
+      } | null = null;
       if (usingByok && byokProvider === 'groq') {
         const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
@@ -436,8 +443,17 @@ async function startServer() {
         }
         const groqData = (await groqRes.json()) as {
           choices?: Array<{ message?: { content?: string } }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
         };
         rawOutput = groqData?.choices?.[0]?.message?.content?.trim() || '';
+        if (groqData?.usage) {
+          usageMeta = {
+            totalTokens: Number(groqData.usage.total_tokens) || 0,
+            inputTokens: Number(groqData.usage.prompt_tokens) || 0,
+            outputTokens: Number(groqData.usage.completion_tokens) || 0,
+            thoughtTokens: 0,
+          };
+        }
       } else {
         const client = usingByok
           ? new GoogleGenAI({
@@ -461,6 +477,15 @@ async function startServer() {
           store: false,
         });
         rawOutput = interaction.output_text?.trim() || '';
+        const u = (interaction as { usage?: Record<string, unknown> })?.usage;
+        if (u) {
+          usageMeta = {
+            totalTokens: Number(u.total_tokens) || 0,
+            inputTokens: Number(u.total_input_tokens) || 0,
+            outputTokens: Number(u.total_output_tokens) || 0,
+            thoughtTokens: Number(u.total_thought_tokens) || 0,
+          };
+        }
       }
 
       if (!rawOutput) {
@@ -504,7 +529,11 @@ async function startServer() {
         fixSnippet: rawFix.slice(0, 6000),
         suggestedTool: validTools.has(rawTool) ? rawTool : 'none',
         reaction: sanitizeStr(parsed.reaction, 120, 'Done!'),
-        estimatedTokens: Math.ceil((combinedInput.length + rawOutput.length) / 4),
+        estimatedTokens:
+          usageMeta?.totalTokens && usageMeta.totalTokens > 0
+            ? usageMeta.totalTokens
+            : Math.ceil((combinedInput.length + rawOutput.length) / 4),
+        ...(usageMeta ? { usage: usageMeta } : {}),
         modelUsed: chosenModel,
         provider: usingByok ? byokProvider : 'proxy',
       });
@@ -529,6 +558,343 @@ async function startServer() {
 
   app.post('/api/pet/assist', handlePetAssist);
   app.post('/api/jarvis/assist', handlePetAssist);
+
+  const ROUTE_SCHEMA = {
+    type: 'object',
+    properties: {
+      t: { type: 'string', enum: ['chat', 'act'], description: 'chat=direct answer, act=ordered desktop action steps' },
+      r: { type: 'string', description: 'concise reply text shown to the user' },
+      s: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            tool: {
+              type: 'string',
+              enum: ['open', 'find', 'read', 'notepad', 'code', 'web', 'deliverable'],
+            },
+            a: { type: 'string', description: 'argument (app alias, URL, filename, search query, path, project name, or deliverable kind)' },
+            c: { type: 'string', description: 'optional full plain-text content for notepad/code/deliverable' },
+          },
+          required: ['tool', 'a'],
+        },
+      },
+    },
+    required: ['t', 'r'],
+  } as const;
+
+  const PLAN_SCHEMA = {
+    type: 'object',
+    properties: {
+      steps: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            tool: {
+              type: 'string',
+              enum: ['find_file', 'open_path', 'read_file', 'read_screen', 'summarize', 'chat'],
+            },
+            arg: { type: 'string' },
+          },
+          required: ['tool', 'arg'],
+        },
+      },
+      finalInstruction: { type: 'string' },
+    },
+    required: ['steps', 'finalInstruction'],
+  } as const;
+
+  function extractUsageMeta(interaction: unknown) {
+    const u = (interaction as { usage?: Record<string, unknown> })?.usage;
+    if (!u) return null;
+    return {
+      totalTokens: Number(u.total_tokens) || 0,
+      inputTokens: Number(u.total_input_tokens) || 0,
+      outputTokens: Number(u.total_output_tokens) || 0,
+      thoughtTokens: Number(u.total_thought_tokens) || 0,
+    };
+  }
+
+  // Local Action AST router endpoint (parity with proxy/worker.js /ai/route)
+  app.post('/ai/route', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (isRateLimited(clientIp) || isDailyCapped(clientIp)) {
+      res.status(429).json({ error: 'Rate limit reached. Give your pet a quick breather and try again shortly.' });
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({ error: 'AI backend is not configured yet. Add GEMINI_API_KEY in Settings > Secrets.' });
+      return;
+    }
+
+    const prompt = sanitizeStr(req.body?.prompt, 1000);
+    const context = sanitizeStr(req.body?.context, 3500);
+    if (!prompt) {
+      res.status(400).json({ error: 'Missing prompt.' });
+      return;
+    }
+
+    const petName = sanitizeStr(req.body?.petName, 24, 'Pixo') || 'Pixo';
+    const systemInstruction = [
+      `You are ${petName}, a desktop pet Action AST router. Return valid JSON ONLY.`,
+      'Use t="chat" for direct conversational answers or questions.',
+      'Use t="act" for desktop tasks requiring ordered executable steps in s.',
+      'Allowed tools: open (app alias like notepad/vscode/chrome or https URL), find (local file query), read (local file path), notepad (a=filename without spaces, c=full plain-text note content), code (a=projectName), web (search query), deliverable (a=csv|slides|doc|md, c=content).',
+      'For multi-step requests (e.g. create a file/note AND open VS Code), include every step in execution order inside s.',
+      'Keep r concise and helpful.',
+    ].join('\n');
+    const userInput = `User request: ${prompt}\nContext: ${context || '(none)'}`;
+    const modelUsed = AI_POLICY.fallbackChain.quick[0] || 'gemini-3.5-flash-lite';
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: modelUsed,
+        input: userInput,
+        system_instruction: systemInstruction,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: ROUTE_SCHEMA,
+        },
+        store: false,
+      });
+
+      type RouteValidation =
+        | { ok: true; route: { type: string; reply: string; steps: unknown[]; finalInstruction?: string; t?: string } }
+        | { ok: false; code: string; message: string; errors: string[] };
+
+      let rawText = interaction.output_text?.trim() || '';
+      let usageMeta = extractUsageMeta(interaction);
+      let validated = validateRouteSchema(rawText) as RouteValidation;
+
+      // Single schema-repair retry if model output fails strict validation.
+      if (!validated.ok) {
+        const repairInteraction = await ai.interactions.create({
+          model: modelUsed,
+          input: buildSchemaRepairPrompt(rawText, validated.errors),
+          system_instruction: systemInstruction,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: ROUTE_SCHEMA,
+          },
+          store: false,
+        });
+        rawText = repairInteraction.output_text?.trim() || '';
+        const repairUsage = extractUsageMeta(repairInteraction);
+        if (repairUsage && usageMeta) {
+          usageMeta = {
+            totalTokens: usageMeta.totalTokens + repairUsage.totalTokens,
+            inputTokens: usageMeta.inputTokens + repairUsage.inputTokens,
+            outputTokens: usageMeta.outputTokens + repairUsage.outputTokens,
+            thoughtTokens: usageMeta.thoughtTokens + repairUsage.thoughtTokens,
+          };
+        } else if (repairUsage) {
+          usageMeta = repairUsage;
+        }
+        validated = validateRouteSchema(rawText) as RouteValidation;
+      }
+
+      if (!validated.ok) {
+        res.status(502).json({
+          error: validated.message || 'AI response failed schema validation.',
+          code: validated.code,
+          details: validated.errors,
+        });
+        return;
+      }
+
+      const estimatedTokens =
+        usageMeta?.totalTokens && usageMeta.totalTokens > 0
+          ? usageMeta.totalTokens
+          : Math.ceil((userInput.length + rawText.length) / 4);
+
+      res.json({
+        type: validated.route.type,
+        reply: validated.route.reply,
+        steps: validated.route.steps,
+        ...(usageMeta ? { usage: usageMeta } : {}),
+        estimatedTokens,
+        modelUsed,
+        provider: 'proxy',
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error('AI route API error:', msg);
+      if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
+        res.status(403).json({ error: 'Check GEMINI_API_KEY in Settings > Secrets and try again.' });
+        return;
+      }
+      if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+        res.status(429).json({ error: 'AI quota reached. Try again shortly.' });
+        return;
+      }
+      res.status(502).json({ error: 'Could not route that request right now.' });
+    }
+  });
+
+  // Local multi-step planner endpoint (parity with proxy/worker.js /ai/plan)
+  app.post('/ai/plan', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (isRateLimited(clientIp) || isDailyCapped(clientIp)) {
+      res.status(429).json({ error: 'Rate limit reached. Try again shortly.' });
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({ error: 'AI backend is not configured yet. Add GEMINI_API_KEY in Settings > Secrets.' });
+      return;
+    }
+
+    const prompt = sanitizeStr(req.body?.prompt, 1000);
+    const context = sanitizeStr(req.body?.context, 12000);
+    if (!prompt) {
+      res.status(400).json({ error: 'Missing prompt.' });
+      return;
+    }
+
+    const systemInstruction = [
+      'You are a tool planner for a desktop pet assistant.',
+      'Map the user request into an ordered list of executable steps.',
+      'Allowed tools: find_file, open_path, read_file, read_screen, summarize, chat.',
+      'Return strictly valid JSON with keys: steps (array of { tool, arg }), finalInstruction (string).',
+    ].join('\n');
+    const userInput = `User request: ${prompt}\nContext: ${context || '(none)'}`;
+    const modelUsed = AI_POLICY.fallbackChain.quick[0] || 'gemini-3.5-flash-lite';
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: modelUsed,
+        input: userInput,
+        system_instruction: systemInstruction,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: PLAN_SCHEMA,
+        },
+        store: false,
+      });
+
+      const rawText = interaction.output_text?.trim() || '';
+      const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
+      const allowedTools = new Set(AI_POLICY.schema.planTools);
+      const rawSteps = Array.isArray(parsed.steps) ? parsed.steps : [];
+      const steps = rawSteps
+        .slice(0, AI_POLICY.schema.maxSteps)
+        .map((s) => {
+          const obj = (s && typeof s === 'object' ? s : {}) as Record<string, unknown>;
+          const tool = sanitizeStr(obj.tool, 32, 'chat');
+          return {
+            tool: allowedTools.has(tool) ? tool : 'chat',
+            arg: sanitizeStr(obj.arg, 500, ''),
+          };
+        });
+      if (steps.length === 0) steps.push({ tool: 'chat', arg: prompt });
+      const usageMeta = extractUsageMeta(interaction);
+      const estimatedTokens =
+        usageMeta?.totalTokens && usageMeta.totalTokens > 0
+          ? usageMeta.totalTokens
+          : Math.ceil((userInput.length + rawText.length) / 4);
+
+      res.json({
+        steps,
+        finalInstruction: sanitizeStr(parsed.finalInstruction, 500, prompt) || prompt,
+        ...(usageMeta ? { usage: usageMeta } : {}),
+        estimatedTokens,
+        modelUsed,
+        provider: 'proxy',
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error('AI plan API error:', msg);
+      res.status(502).json({ error: 'Could not plan that request right now.' });
+    }
+  });
+
+  // Streaming SSE chat endpoint (parity with proxy/worker.js /api/pet/chat)
+  app.post('/api/pet/chat', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    if (isRateLimited(clientIp) || isDailyCapped(clientIp)) {
+      res.status(429).json({ error: 'Rate limit reached. Try again shortly.' });
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({ error: 'AI backend is not configured yet. Add GEMINI_API_KEY in Settings > Secrets.' });
+      return;
+    }
+
+    const prompt = sanitizeStr(req.body?.prompt || req.body?.command, 12000);
+    if (!prompt) {
+      res.status(400).json({ error: 'Missing required `prompt`.' });
+      return;
+    }
+
+    const petName = sanitizeStr(req.body?.petName, 24, 'Pixo') || 'Pixo';
+    const rawVibe = sanitizeStr(req.body?.vibe, 16, 'bestie');
+    const vibe = rawVibe === 'hype' || rawVibe === 'silent' ? rawVibe : 'bestie';
+    const wantsStream = Boolean(req.body?.stream);
+    const modelUsed = AI_POLICY.fallbackChain.quick[0] || 'gemini-3.5-flash-lite';
+    const systemInstruction = `You are ${petName}, a helpful desktop companion. Vibe: ${vibe}. Keep replies clear, accurate, and concise. Use conversation history in the prompt for follow-up context.`;
+
+    if (!wantsStream) {
+      try {
+        const interaction = await ai.interactions.create({
+          model: modelUsed,
+          input: prompt,
+          system_instruction: systemInstruction,
+          store: false,
+        });
+        const text = interaction.output_text?.trim() || '';
+        if (!text) {
+          res.status(502).json({ error: 'AI returned an empty response.' });
+          return;
+        }
+        const usageMeta = extractUsageMeta(interaction);
+        res.json({
+          text,
+          modelUsed,
+          provider: 'proxy',
+          ...(usageMeta ? { usage: usageMeta } : {}),
+          estimatedTokens:
+            usageMeta?.totalTokens && usageMeta.totalTokens > 0
+              ? usageMeta.totalTokens
+              : Math.ceil((prompt.length + text.length) / 4),
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        console.error('Pet chat API error:', msg);
+        res.status(502).json({ error: 'Chat request failed.' });
+      }
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.write(`event: meta\ndata: ${JSON.stringify({ provider: 'proxy', modelUsed })}\n\n`);
+
+    try {
+      const stream = await ai.interactions.create({
+        model: modelUsed,
+        input: prompt,
+        system_instruction: systemInstruction,
+        stream: true,
+        store: false,
+      });
+      for await (const event of stream) {
+        if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+          res.write(`data: ${JSON.stringify({ delta: event.delta.text })}\n\n`);
+        }
+      }
+      res.write('data: [DONE]\n\n');
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Stream interrupted.';
+      res.write(`event: error\ndata: ${JSON.stringify({ error: msg })}\n\n`);
+    } finally {
+      res.end();
+    }
+  });
 
   // Shared helper to execute a structured JSON completion using server Gemini or optional BYOK Gemini/Groq
   async function runBuildCompletion(

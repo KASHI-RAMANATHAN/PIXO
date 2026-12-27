@@ -133,6 +133,7 @@ import {
   sanitizeNoteFilename,
   searchUserFiles,
   setClickThrough,
+  startMcpServer,
   streamWriteFile,
   subscribeMediaStatus,
   subscribeTrayEvents,
@@ -140,6 +141,9 @@ import {
   writeClipboardText,
   expandWindow,
   collapseWindow,
+  beginPetDrag,
+  updatePetDrag,
+  endPetDrag,
   generateDeliverable,
   openUrlOrApp,
   scaffoldAndOpenVSCode,
@@ -377,6 +381,8 @@ export default function App() {
   const speechQueueRef = useRef(createSpeechQueue({ maxQueued: 3, maxLength: 180 }));
   const focusClockRef = useRef(createCountdownClock());
   const lastSavedPosRef = useRef<string>('');
+  const nativeDragPollRef = useRef<number | null>(null);
+  const nativeDragInFlightRef = useRef<boolean>(false);
 
   const dragRef = useRef({
     active: false,
@@ -668,40 +674,72 @@ export default function App() {
           setPetConfig(resolveStartupPetConfig(exeName) as PetConfig);
         }
       }
-      const area = await getWorkArea();
-      if (!mounted) return;
-      const workWidth = Math.max(320, area.width);
-      const workHeight = Math.max(260, area.height);
-      setViewport({ width: workWidth, height: workHeight });
-      const sim = createDesktopSim(workWidth, workHeight, FLOOR_INSET);
-      simRef.current = sim;
-      const localArea = { x: 0, y: 0, width: workWidth, height: workHeight };
-      const saved = loadLastPosition();
-      if (saved) {
-        const clamped = clampPetToWorkArea(saved, localArea, PET_SIZE, PET_SIZE, FLOOR_INSET);
-        sim.x = clamped.x;
-        sim.y = clamped.y;
-        sim.targetX = clamped.x;
+      if (isTauri) {
+        const winWidth = Math.max(130, window.innerWidth || 130);
+        const winHeight = Math.max(150, window.innerHeight || 150);
+        const bottomInset = 22;
+        setViewport({ width: winWidth, height: winHeight });
+        const sim = createDesktopSim(winWidth, winHeight, bottomInset);
+        sim.x = Math.round(winWidth / 2);
+        sim.y = Math.round(winHeight - bottomInset);
+        sim.targetX = sim.x;
         sim.vx = 0;
         sim.vy = 0;
         sim.isGrounded = true;
+        simRef.current = sim;
+        setPose({ x: sim.x, y: sim.y, scaleX: 1, scaleY: 1, facing: sim.facing });
       } else {
-        const clamped = clampPetToWorkArea(
-          { x: sim.x, y: sim.y },
-          localArea,
-          PET_SIZE,
-          PET_SIZE,
-          FLOOR_INSET
-        );
-        sim.x = clamped.x;
-        sim.y = clamped.y;
+        const area = await getWorkArea();
+        if (!mounted) return;
+        const workWidth = Math.max(320, area.width);
+        const workHeight = Math.max(260, area.height);
+        setViewport({ width: workWidth, height: workHeight });
+        const sim = createDesktopSim(workWidth, workHeight, FLOOR_INSET);
+        simRef.current = sim;
+        const localArea = { x: 0, y: 0, width: workWidth, height: workHeight };
+        const saved = loadLastPosition();
+        if (saved) {
+          const clamped = clampPetToWorkArea(saved, localArea, PET_SIZE, PET_SIZE, FLOOR_INSET);
+          sim.x = clamped.x;
+          sim.y = clamped.y;
+          sim.targetX = clamped.x;
+          sim.vx = 0;
+          sim.vy = 0;
+          sim.isGrounded = true;
+        } else {
+          const clamped = clampPetToWorkArea(
+            { x: sim.x, y: sim.y },
+            localArea,
+            PET_SIZE,
+            PET_SIZE,
+            FLOOR_INSET
+          );
+          sim.x = clamped.x;
+          sim.y = clamped.y;
+        }
+        setPose({ x: sim.x, y: sim.y, scaleX: 1, scaleY: 1, facing: sim.facing });
       }
-      setPose({ x: sim.x, y: sim.y, scaleX: 1, scaleY: 1, facing: sim.facing });
     };
     void init();
 
     const reclampToWorkArea = async () => {
       if (!mounted) return;
+      if (isTauri) {
+        const winWidth = Math.max(130, window.innerWidth || 130);
+        const winHeight = Math.max(150, window.innerHeight || 150);
+        const bottomInset = 22;
+        setViewport({ width: winWidth, height: winHeight });
+        const sim = simRef.current;
+        if (!sim) return;
+        updateSimBounds(sim, winWidth, winHeight, bottomInset);
+        sim.x = Math.round(winWidth / 2);
+        sim.y = Math.round(winHeight - bottomInset);
+        sim.vx = 0;
+        sim.vy = 0;
+        sim.isGrounded = true;
+        setPose((p) => ({ ...p, x: sim.x, y: sim.y }));
+        return;
+      }
       const area = await getWorkArea();
       if (!mounted || !area) return;
       const workWidth = Math.max(320, area.width);
@@ -806,6 +844,10 @@ export default function App() {
       window.clearTimeout(hintTimer);
       if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
       if (progressTimerRef.current) window.clearInterval(progressTimerRef.current);
+      if (nativeDragPollRef.current !== null) {
+        window.clearInterval(nativeDragPollRef.current);
+        nativeDragPollRef.current = null;
+      }
       soundSynth.stopAllAmbient();
     };
   }, [isTauri]);
@@ -967,9 +1009,9 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [speechBubble, syncSpeechBubble]);
 
-  // Persist the pet's last position.
+  // Persist the pet's last position (browser preview; Tauri persists OS window coords in Rust).
   useEffect(() => {
-    if (viewMode !== 'overlay') return;
+    if (isTauri || viewMode !== 'overlay') return;
     const persist = () => {
       const sim = simRef.current;
       if (!sim) return;
@@ -986,7 +1028,7 @@ export default function App() {
       window.removeEventListener('beforeunload', persist);
       persist();
     };
-  }, [viewMode]);
+  }, [isTauri, viewMode]);
 
   // Alt+Space toggles command pill; Ctrl+Alt+P fallback; Esc/Escape closes it; click pet expands.
   useEffect(() => {
@@ -1027,18 +1069,36 @@ export default function App() {
       last = now;
       const sim = simRef.current;
       if (sim) {
-        const freezeWalk = pillOpen || petState === 'executing' || petState === 'coding' || petState === 'listening' || focusActive;
-        stepDesktopSim(sim, dt, {
-          paused: paused || (freezeWalk && sim.isGrounded && sim.state !== 'dragged'),
-          onBounce: (impact: number) => soundSynth.playBounce(impact),
-        });
-        setPose({
-          x: sim.x,
-          y: sim.y,
-          scaleX: sim.scaleX,
-          scaleY: sim.scaleY,
-          facing: sim.facing,
-        });
+        if (isTauri) {
+          const winWidth = Math.max(130, window.innerWidth || 130);
+          const winHeight = Math.max(150, window.innerHeight || 150);
+          const bottomInset = 22;
+          sim.x = Math.round(winWidth / 2);
+          sim.y = Math.round(winHeight - bottomInset);
+          sim.isGrounded = true;
+          sim.vx = 0;
+          sim.vy = 0;
+          setPose({
+            x: sim.x,
+            y: sim.y,
+            scaleX: sim.scaleX,
+            scaleY: sim.scaleY,
+            facing: sim.facing,
+          });
+        } else {
+          const freezeWalk = pillOpen || petState === 'executing' || petState === 'coding' || petState === 'listening' || focusActive;
+          stepDesktopSim(sim, dt, {
+            paused: paused || (freezeWalk && sim.isGrounded && sim.state !== 'dragged'),
+            onBounce: (impact: number) => soundSynth.playBounce(impact),
+          });
+          setPose({
+            x: sim.x,
+            y: sim.y,
+            scaleX: sim.scaleX,
+            scaleY: sim.scaleY,
+            facing: sim.facing,
+          });
+        }
       }
       rafRef.current = window.requestAnimationFrame(tick);
     };
@@ -1046,7 +1106,7 @@ export default function App() {
     return () => {
       if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
     };
-  }, [paused, pillOpen, petState, focusActive]);
+  }, [isTauri, paused, pillOpen, petState, focusActive]);
 
   // Smooth cursor eye tracking + dynamic Tauri cursor click-through
   useEffect(() => {
@@ -1486,7 +1546,14 @@ export default function App() {
     async (q: string) => {
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 15000);
-      let route: { type: string; reply: string; steps: any[]; followUpPrompt: string } | null = null;
+      let route: {
+        type: string;
+        reply: string;
+        steps: any[];
+        followUpPrompt: string;
+        estimatedTokens?: number;
+        usage?: { totalTokens?: number };
+      } | null = null;
       try {
         route = await runAiRoute({
           prompt: q,
@@ -1514,8 +1581,17 @@ export default function App() {
       }
       window.clearTimeout(timeoutId);
 
+      const isUnlimited = Boolean(proState.active || byokState.active);
+      const routeTokens =
+        Number(route?.usage?.totalTokens) ||
+        Number(route?.estimatedTokens) ||
+        estimateTokens(`${q}${route?.reply || ''}${JSON.stringify(route?.steps || [])}`);
+      if (!isUnlimited && routeTokens > 0) {
+        setUsage(consumeFreeAsk() as UsageState);
+        setTokenUsage(recordTokens(routeTokens) as TokenUsageState);
+      }
+
       if (route?.type === 'answer') {
-        // FIX: Render the actual reply text, not "Done"
         const reply = route.reply || 'Done.';
         setResult({
           kind: 'answer',
@@ -1552,25 +1628,34 @@ export default function App() {
         let readContent = '';
         let screenContent = '';
 
+        let renderedTerminalResult = false;
+        const normalizeActionTool = (rawTool: string) => {
+          const t = String(rawTool || '').trim().toLowerCase();
+          if (t === 'open' || t === 'open_target' || t === 'open_path') return 'open_target';
+          if (t === 'find' || t === 'find_file') return 'find_file';
+          if (t === 'read' || t === 'read_file') return 'read_file';
+          if (t === 'notepad' || t === 'write_notepad') return 'write_notepad';
+          if (t === 'code' || t === 'coding_agent') return 'coding_agent';
+          if (t === 'web') return 'web';
+          return t;
+        };
+
         for (let i = 0; i < steps.length; i += 1) {
           const step = steps[i] || {};
-          const tool = String(step.tool || '');
+          const rawTool = String(step.tool || '');
+          const tool = normalizeActionTool(rawTool);
           
           setResult({
             kind: 'info',
             badge: 'AI ROUTE',
-            headline: `Executing step ${i + 1}/${steps.length}: ${tool}...`,
+            headline: `Executing step ${i + 1}/${steps.length}: ${rawTool || tool}...`,
             bullets: [],
             fixSnippet: '',
           });
           
-          // Web research steps: show special badge for browser open from web results
-          const isWebResearchStep = tool === 'open_target' && /^https?:\/\//i.test(String(step.target || ''));
-          const displayBadge = isWebResearchStep ? 'WEB' : 'AI ROUTE';
-
           try {
             if (tool === 'write_notepad') {
-              const filename = String(step.filename || '').trim() || 'pixo_note';
+              const filename = String(step.filename || step.arg || '').trim() || 'pixo_note';
               const content = String(step.content || '').trim();
               if (content) {
                 notepadContent = content;
@@ -1596,6 +1681,7 @@ export default function App() {
                       fallbackReason: noteRes.fallbackPreview ? (noteRes.error || 'Editor did not open.') : undefined,
                     });
                   }
+                  renderedTerminalResult = true;
                   setResult({
                     kind: 'success',
                     badge: 'NOTEPAD',
@@ -1606,6 +1692,7 @@ export default function App() {
                     fixSnippet: content,
                   });
                 } else if (!noteRes.needsOverwrite) {
+                  renderedTerminalResult = true;
                   setResult({
                     kind: 'error',
                     badge: 'NOTEPAD',
@@ -1616,7 +1703,7 @@ export default function App() {
                 }
               }
             } else if (tool === 'open_target') {
-              const target = String(step.target || '').trim();
+              const target = String(step.target || step.arg || '').trim();
               if (target) {
                 openedTarget = target;
                 // All URL/app targets go through the safe launcher path.
@@ -1631,18 +1718,36 @@ export default function App() {
                   });
                   return;
                 }
+                const isWebUrl = /^https?:\/\//i.test(target);
+                renderedTerminalResult = true;
                 setResult({
                   kind: 'success',
-                  badge: 'WEB',
+                  badge: isWebUrl ? 'WEB' : 'OPEN',
                   headline: `Opened ${target}`,
                   bullets: [reply],
                   fixSnippet: '',
                 });
               }
+            } else if (tool === 'web') {
+              const webQuery = String(step.query || step.arg || '').trim();
+              if (webQuery) {
+                const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(webQuery)}`;
+                const openRes = await openUrlOrApp(searchUrl);
+                renderedTerminalResult = true;
+                setResult({
+                  kind: openRes.ok ? 'success' : 'error',
+                  badge: 'WEB',
+                  headline: openRes.ok ? `Searched "${webQuery}"` : 'Could not open browser search',
+                  bullets: [openRes.ok ? reply : (openRes.error || 'Failed to open browser')],
+                  fixSnippet: '',
+                });
+                if (!openRes.ok) return;
+              }
             } else if (tool === 'find_file') {
               const query = String(step.query || step.arg || q).trim();
               const searchRes = await searchUserFiles(query);
               foundFiles = Array.isArray(searchRes?.files) ? searchRes.files : [];
+              renderedTerminalResult = true;
               setResult({
                 kind: 'files',
                 badge: 'AI ROUTE',
@@ -1846,14 +1951,16 @@ export default function App() {
           }
         }
 
-        // Show final result after all actions completed
-        setResult({
-          kind: 'answer',
-          badge: 'AI',
-          headline: 'Done',
-          bullets: [reply],
-          fixSnippet: notepadContent || readContent || screenContent || '',
-        });
+        // Only show generic Done card if no action step already rendered a specific card
+        if (!renderedTerminalResult) {
+          setResult({
+            kind: 'answer',
+            badge: 'AI',
+            headline: 'Done',
+            bullets: [reply],
+            fixSnippet: notepadContent || readContent || screenContent || '',
+          });
+        }
         flashSuccess('default', { message: reply }, { badge: 'AI', ms: 5000 });
         return;
       }
@@ -1996,7 +2103,7 @@ export default function App() {
         });
       }
     },
-    [petConfig.petName, petConfig.vibe, callPetAi, flashSuccess]
+    [petConfig.petName, petConfig.vibe, proState.active, byokState.active, callPetAi, flashSuccess]
   );
 
   const handleOpenProActivation = useCallback(() => {
@@ -3266,7 +3373,29 @@ export default function App() {
     say('copied');
   };
 
-  // Drag & throw physics
+  // Drag & throw physics (browser preview) / free multi-monitor OS window drag (Tauri desktop)
+  const stopNativeDragPolling = () => {
+    if (nativeDragPollRef.current !== null) {
+      window.clearInterval(nativeDragPollRef.current);
+      nativeDragPollRef.current = null;
+    }
+    nativeDragInFlightRef.current = false;
+  };
+
+  const pumpNativeDrag = () => {
+    if (nativeDragInFlightRef.current || !dragRef.current.active) return;
+    nativeDragInFlightRef.current = true;
+    void updatePetDrag()
+      .then((res: any) => {
+        if (res?.moved) {
+          dragRef.current.moved = true;
+        }
+      })
+      .finally(() => {
+        nativeDragInFlightRef.current = false;
+      });
+  };
+
   const handleActorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.stopPropagation();
@@ -3290,12 +3419,26 @@ export default function App() {
     sim.state = 'dragged';
     sim.isGrounded = false;
     dispatchPet({ type: PET_STATE_ACTIONS.SET_DRAGGED, value: true });
+
+    if (isTauri) {
+      forceClickThrough(false);
+      stopNativeDragPolling();
+      void beginPetDrag().then(() => {
+        if (!dragRef.current.active) return;
+        nativeDragPollRef.current = window.setInterval(pumpNativeDrag, 16);
+      });
+    }
   };
 
   const handleActorPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     const sim = simRef.current;
     if (!drag.active || !sim) return;
+    if (isTauri) {
+      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) > 6) drag.moved = true;
+      pumpNativeDrag();
+      return;
+    }
     if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) > 6) drag.moved = true;
     const now = performance.now();
     const dt = Math.max(0.008, (now - drag.lastT) / 1000);
@@ -3319,6 +3462,24 @@ export default function App() {
       // ignore
     }
     dispatchPet({ type: PET_STATE_ACTIONS.SET_DRAGGED, value: false });
+
+    if (isTauri) {
+      stopNativeDragPolling();
+      const movedLocally = drag.moved;
+      void endPetDrag().then((res: any) => {
+        sim.state = 'idle';
+        sim.vx = 0;
+        sim.vy = 0;
+        sim.isGrounded = true;
+        const moved = Boolean(res?.moved || movedLocally);
+        if (!moved) {
+          soundSynth.playBoopChirp();
+          applyCollapseDecision('pet-click');
+        }
+      });
+      return;
+    }
+
     if (!drag.moved) {
       sim.state = 'idle';
       sim.vx = 0;
@@ -3405,8 +3566,15 @@ export default function App() {
   // Anchor coordinates directly above the pet's head
   const actorLeft = Math.round(pose.x - PET_SIZE / 2);
   const actorTop = Math.round(pose.y - PET_SIZE);
-  const pillLeft = Math.max(12, Math.min(viewport.width - PILL_WIDTH - 12, Math.round(pose.x - PILL_WIDTH / 2)));
-  const pillBottom = Math.max(FLOOR_INSET + PET_SIZE + 8, Math.round(viewport.height - actorTop + 10));
+  const effectivePillWidth = isTauri
+    ? Math.min(PILL_WIDTH, Math.max(240, viewport.width - 16))
+    : PILL_WIDTH;
+  const pillLeft = isTauri
+    ? Math.round((viewport.width - effectivePillWidth) / 2)
+    : Math.max(12, Math.min(viewport.width - PILL_WIDTH - 12, Math.round(pose.x - PILL_WIDTH / 2)));
+  const pillBottom = isTauri
+    ? Math.max(PET_SIZE + 30, Math.round(viewport.height - actorTop + 8))
+    : Math.max(FLOOR_INSET + PET_SIZE + 8, Math.round(viewport.height - actorTop + 10));
   const alertLeft = clampBubbleX({ petX: pose.x, bubbleWidth: 280, viewportWidth: viewport.width });
   const alertBottom = Math.round(viewport.height - actorTop + 12);
   const toastBubbleWidth = toast?.code || (toast?.bullets && toast.bullets.length > 0) ? 336 : 290;
@@ -3448,7 +3616,7 @@ export default function App() {
   return (
     <div
       ref={stageRef}
-      className={`dp-stage ${isTauri ? '' : 'dp-stage--preview'}`}
+      className={`dp-stage ${isTauri ? 'dp-stage--tauri' : 'dp-stage--preview'}`}
       onDragOver={(e) => {
         e.preventDefault();
         setDropActive(true);
@@ -3770,6 +3938,7 @@ export default function App() {
         onPointerDown={handleActorPointerDown}
         onPointerMove={handleActorPointerMove}
         onPointerUp={handleActorPointerUp}
+        onPointerCancel={handleActorPointerUp}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();

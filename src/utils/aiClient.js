@@ -647,9 +647,16 @@ export async function runAiPlan({ prompt, context = '', petName = 'Bit', vibe = 
     finalInstruction: typeof data?.finalInstruction === 'string' && data.finalInstruction.trim()
       ? data.finalInstruction.trim()
       : prompt,
+    ...(data?.usage ? { usage: data.usage } : {}),
+    ...(Number.isFinite(Number(data?.estimatedTokens)) ? { estimatedTokens: Number(data.estimatedTokens) } : {}),
+    ...(typeof data?.modelUsed === 'string' ? { modelUsed: data.modelUsed } : {}),
+    ...(typeof data?.provider === 'string' ? { provider: data.provider } : {}),
   };
 }
 
+/**
+ * @param {{ prompt: string, context?: string, petName?: string, vibe?: string, signal?: AbortSignal | null }} params
+ */
 export async function runAiRoute({ prompt, context = '', petName = 'Bit', vibe = 'bestie', signal = null }) {
   if (isOffline()) {
     throw createOfflineError(vibe, petName);
@@ -699,5 +706,9 @@ export async function runAiRoute({ prompt, context = '', petName = 'Bit', vibe =
     followUpPrompt: typeof data?.followUpPrompt === 'string' && data.followUpPrompt.trim()
       ? data.followUpPrompt.trim()
       : prompt,
+    ...(data?.usage ? { usage: data.usage } : {}),
+    ...(Number.isFinite(Number(data?.estimatedTokens)) ? { estimatedTokens: Number(data.estimatedTokens) } : {}),
+    ...(typeof data?.modelUsed === 'string' ? { modelUsed: data.modelUsed } : {}),
+    ...(typeof data?.provider === 'string' ? { provider: data.provider } : {}),
   };
 }

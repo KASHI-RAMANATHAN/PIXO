@@ -13,6 +13,7 @@ pub mod eyedropper;
 mod pet_tools;
 pub mod finder;
 pub mod vitals_engine;
+pub mod window_manager;
 
 const MAX_SEARCH_DEPTH: usize = 3;
 const SECONDARY_DRIVE_DEPTH: usize = 4;
@@ -3193,26 +3194,9 @@ struct SlideTheme {
     title: String,
 }
 
-fn fit_window_to_work_area(window: &tauri::WebviewWindow, width: f64, height: f64) {
-    if let Ok(Some(monitor)) = window.primary_monitor() {
-        let scale = monitor.scale_factor();
-        let area = monitor.work_area();
-        let work_area_bottom = area.position.y as f64 + area.size.height as f64;
-        let margin = 8.0; // 8px margin above taskbar
-        
-        // Calculate y so bottom edge stays within work area
-        let max_y = work_area_bottom - height - margin;
-        let y = (area.position.y as f64 / scale).min(max_y / scale);
-        
-        let _ = window.set_position(tauri::LogicalPosition::new(
-            area.position.x as f64 / scale,
-            y,
-        ));
-        let _ = window.set_size(tauri::LogicalSize::new(
-            width,
-            height,
-        ));
-    }
+#[allow(dead_code)]
+fn fit_window_to_work_area(window: &tauri::WebviewWindow, _width: f64, _height: f64) {
+    let _ = window_manager::collapse_window_restore(window);
 }
 
 /// Local, protocol-free pet simulation core (Phase 1).
@@ -3815,7 +3799,7 @@ pub mod commands {
     use serde::{Deserialize, Serialize};
     use std::fs;
     use std::path::PathBuf;
-    use crate::{user_home_dir, fit_window_to_work_area};
+    use crate::user_home_dir;
 
     #[tauri::command]
     pub fn set_click_through(window: tauri::WebviewWindow, ignore: bool) -> Result<(), String> {
@@ -3848,19 +3832,75 @@ pub mod commands {
 
     #[tauri::command]
     pub fn get_work_area(window: tauri::WebviewWindow) -> Result<super::WorkAreaMetrics, String> {
-        let monitor = window
-            .primary_monitor()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "No primary monitor detected".to_string())?;
-        let scale = monitor.scale_factor();
-        let area = monitor.work_area();
-        Ok(super::WorkAreaMetrics {
-            x: area.position.x as f64 / scale,
-            y: area.position.y as f64 / scale,
-            width: area.size.width as f64 / scale,
-            height: area.size.height as f64 / scale,
-            scale_factor: scale,
+        super::window_manager::get_current_work_area(&window)
+    }
+
+    #[tauri::command]
+    pub fn get_all_monitors(
+        window: tauri::WebviewWindow,
+    ) -> Vec<super::window_manager::MonitorBounds> {
+        super::window_manager::collect_monitors(&window)
+    }
+
+    #[tauri::command]
+    pub fn get_window_outer_pos(
+        window: tauri::WebviewWindow,
+    ) -> Result<super::window_manager::WindowOuterBounds, String> {
+        let pos = window.outer_position().map_err(|e| e.to_string())?;
+        let size = window.outer_size().map_err(|e| e.to_string())?;
+        Ok(super::window_manager::WindowOuterBounds {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
         })
+    }
+
+    #[tauri::command]
+    pub fn move_pet_window(
+        window: tauri::WebviewWindow,
+        x: i32,
+        y: i32,
+    ) -> Result<super::window_manager::DragStateResult, String> {
+        let (cx, cy) = super::window_manager::move_window_physical(&window, x, y)?;
+        Ok(super::window_manager::DragStateResult {
+            active: false,
+            moved: true,
+            x: cx,
+            y: cy,
+        })
+    }
+
+    #[tauri::command]
+    pub fn begin_pet_drag(
+        window: tauri::WebviewWindow,
+    ) -> Result<super::window_manager::DragStateResult, String> {
+        super::window_manager::begin_drag(&window)
+    }
+
+    #[tauri::command]
+    pub fn update_pet_drag(
+        window: tauri::WebviewWindow,
+    ) -> Result<super::window_manager::DragStateResult, String> {
+        super::window_manager::update_drag(&window)
+    }
+
+    #[tauri::command]
+    pub fn end_pet_drag(
+        window: tauri::WebviewWindow,
+    ) -> Result<super::window_manager::DragStateResult, String> {
+        super::window_manager::end_drag(&window)
+    }
+
+    #[tauri::command]
+    pub fn get_fullscreen_status() -> super::window_manager::FullscreenStatus {
+        let st = super::window_manager::state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        super::window_manager::FullscreenStatus {
+            active: st.hidden_by_fullscreen,
+            hidden_by_fullscreen: st.hidden_by_fullscreen,
+        }
     }
 
     #[tauri::command]
@@ -4171,31 +4211,12 @@ process.stdout.write(JSON.stringify({ status: 'ready', port: 47621 }) + '\n');
 
     #[tauri::command]
     pub fn expand_window(window: tauri::WebviewWindow) -> Result<(), String> {
-        let _ = window.set_size(tauri::LogicalSize::new(420.0, 540.0));
-        // Shift Y up by 390px so it expands upward from the pet
-        if let Ok(Some(monitor)) = window.primary_monitor() {
-            let scale = monitor.scale_factor();
-            let area = monitor.work_area();
-            let work_area_bottom = area.position.y as f64 + area.size.height as f64;
-            let margin = 8.0;
-            
-            // Get current position
-            if let Ok(pos) = window.outer_position() {
-                let new_y = (pos.y as f64 - 390.0).max(area.position.y as f64 / scale);
-                let _ = window.set_position(tauri::LogicalPosition::new(
-                    pos.x as f64,
-                    new_y,
-                ));
-            }
-        }
-        Ok(())
+        super::window_manager::expand_window_anchored(&window)
     }
 
     #[tauri::command]
     pub fn collapse_window(window: tauri::WebviewWindow) -> Result<(), String> {
-        let _ = window.set_size(tauri::LogicalSize::new(130.0, 150.0));
-        fit_window_to_work_area(&window, 130.0, 150.0);
-        Ok(())
+        super::window_manager::collapse_window_restore(&window)
     }
 
     #[tauri::command]
@@ -4336,22 +4357,36 @@ pub fn run() {
         )
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
-                // Start at collapsed size (130x150) positioned in work area
-                fit_window_to_work_area(&win, 130.0, 150.0);
+                // Keep small 130x150 independent window; restore saved position or place bottom-right
+                window_manager::initialize_window(&win);
                 let _ = win.set_ignore_cursor_events(true);
-                
-                // Listen for focus changes to collapse when clicking outside
+
+                // Track manual moves, DPI changes, and focus loss without teleporting the pet
                 let win_clone = win.clone();
-                win.on_window_event(move |event| {
-                    if let tauri::WindowEvent::Focused(focused) = event {
+                win.on_window_event(move |event| match event {
+                    tauri::WindowEvent::Moved(pos) => {
+                        window_manager::handle_window_moved(*pos);
+                    }
+                    tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                        window_manager::handle_scale_factor_changed(&win_clone);
+                        let _ = win_clone.emit("display-metrics-changed", ());
+                    }
+                    tauri::WindowEvent::Focused(focused) => {
                         let _ = win_clone.emit("pixo://focus-changed", *focused);
                         let _ = win_clone.emit("window:focus-changed", *focused);
                         if !*focused {
-                            let _ = win_clone.set_size(tauri::LogicalSize::new(130.0, 150.0));
-                            // Reposition to keep pet anchored
-                            fit_window_to_work_area(&win_clone, 130.0, 150.0);
+                            let should_collapse = {
+                                let st = window_manager::state()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st.is_expanded && !st.hidden_by_fullscreen
+                            };
+                            if should_collapse {
+                                let _ = window_manager::collapse_window_restore(&win_clone);
+                            }
                         }
                     }
+                    _ => {}
                 });
             }
 
@@ -4428,6 +4463,9 @@ pub fn run() {
             // Start local pet simulation timer (3s read-only snapshots, no network/LLM)
             pet_state::start_loop(app.handle().clone());
 
+            // Start multi-monitor topology guard & full-screen auto-hide/restore watcher
+            window_manager::start_window_watcher(app.handle().clone());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -4435,6 +4473,13 @@ pub fn run() {
             commands::get_cursor_client_pos,
             commands::get_active_app,
             commands::get_work_area,
+            commands::get_all_monitors,
+            commands::get_window_outer_pos,
+            commands::move_pet_window,
+            commands::begin_pet_drag,
+            commands::update_pet_drag,
+            commands::end_pet_drag,
+            commands::get_fullscreen_status,
             commands::get_exe_filename,
             commands::panic_clean,
             commands::undo_panic_clean,

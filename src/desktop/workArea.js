@@ -185,3 +185,93 @@ export function restoreLastPosition(saved, options = {}) {
   }
   return { x: Number(saved.x), y: Number(saved.y), monitorId: saved.monitorId ?? null };
 }
+
+/**
+ * Computes the bounding union of all connected monitors (handles negative coords).
+ */
+export function getVirtualDesktopUnion(monitors = []) {
+  const areas = monitors.map((m, i) => normalizeWorkArea(m, `display-${i}`)).filter(Boolean);
+  if (areas.length === 0) return null;
+  let minX = areas[0].x;
+  let minY = areas[0].y;
+  let maxX = areas[0].x + areas[0].width;
+  let maxY = areas[0].y + areas[0].height;
+  for (let i = 1; i < areas.length; i += 1) {
+    const a = areas[i];
+    if (a.x < minX) minX = a.x;
+    if (a.y < minY) minY = a.y;
+    if (a.x + a.width > maxX) maxX = a.x + a.width;
+    if (a.y + a.height > maxY) maxY = a.y + a.height;
+  }
+  return { x: minX, y: minY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) };
+}
+
+/**
+ * Returns true if a window rect at `(pos.x, pos.y)` with `(size.width, size.height)`
+ * overlaps at least one monitor work area by `minOverlap` pixels on each axis.
+ */
+export function isWindowVisibleOnMonitors(pos, size, monitors = [], minOverlap = 40) {
+  if (!pos || !size || !Array.isArray(monitors) || monitors.length === 0) return false;
+  const x = Number(pos.x);
+  const y = Number(pos.y);
+  const w = Number(size.width);
+  const h = Number(size.height);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || w <= 0 || h <= 0) return false;
+  const minW = Math.min(Math.max(1, minOverlap), w);
+  const minH = Math.min(Math.max(1, minOverlap), h);
+  const minArea = minW * minH;
+  return monitors.some((raw, idx) => {
+    const a = normalizeWorkArea(raw, `display-${idx}`);
+    if (!a) return false;
+    const ix1 = Math.max(x, a.x);
+    const iy1 = Math.max(y, a.y);
+    const ix2 = Math.min(x + w, a.x + a.width);
+    const iy2 = Math.min(y + h, a.y + a.height);
+    if (ix2 <= ix1 || iy2 <= iy1) return false;
+    return (ix2 - ix1) * (iy2 - iy1) >= minArea;
+  });
+}
+
+/**
+ * Allows free placement across the entire virtual desktop (including seams and negative
+ * coordinates), clamping into the nearest monitor only if the window leaves all monitors.
+ */
+export function clampWindowToVirtualDesktop(pos, size, monitors = [], minOverlap = 40) {
+  const x = Number(pos?.x ?? 0);
+  const y = Number(pos?.y ?? 0);
+  const w = Math.max(1, Number(size?.width ?? 130));
+  const h = Math.max(1, Number(size?.height ?? 150));
+  if (!Array.isArray(monitors) || monitors.length === 0) {
+    return { x, y };
+  }
+  if (isWindowVisibleOnMonitors({ x, y }, { width: w, height: h }, monitors, minOverlap)) {
+    return { x, y };
+  }
+  const nearest = pickMonitorForPoint(monitors, { x: x + w / 2, y: y + h / 2 });
+  if (!nearest) return { x, y };
+  const maxX = Math.max(nearest.x, nearest.x + nearest.width - w);
+  const maxY = Math.max(nearest.y, nearest.y + nearest.height - h);
+  return {
+    x: Math.max(nearest.x, Math.min(maxX, x)),
+    y: Math.max(nearest.y, Math.min(maxY, y)),
+  };
+}
+
+/**
+ * Preserves valid positions after monitor/resolution changes; rescues only invalid ones.
+ */
+export function rescueWindowPosition(pos, size, monitors = [], minOverlap = 40) {
+  if (!pos || !Number.isFinite(Number(pos.x)) || !Number.isFinite(Number(pos.y))) {
+    const primary = monitors.find((m) => m?.isPrimary) || monitors[0];
+    const area = normalizeWorkArea(primary);
+    if (!area) return { x: 0, y: 0 };
+    const w = Math.max(1, Number(size?.width ?? 130));
+    const h = Math.max(1, Number(size?.height ?? 150));
+    return {
+      x: Math.max(area.x, area.x + area.width - w - 24),
+      y: Math.max(area.y, area.y + area.height - h - 8),
+    };
+  }
+  return clampWindowToVirtualDesktop(pos, size, monitors, minOverlap);
+}
+

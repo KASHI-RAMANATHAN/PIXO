@@ -503,6 +503,11 @@ body,
   animation: dpFadeUp 0.16s var(--dp-ease);
 }
 
+.dp-stage--tauri .dp-pill {
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 170px);
+}
+
 .dp-pill-header {
   display: flex;
   align-items: center;
