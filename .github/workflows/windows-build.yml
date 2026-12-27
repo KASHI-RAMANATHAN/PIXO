@@ -1,0 +1,71 @@
+name: Windows CI Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build:
+    name: Check, Test & Build (Windows MSVC)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install stable MSVC Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Generate Tauri icons from PIXO.svg
+        run: |
+          npx --yes sharp-cli -i PIXO.svg -o app-icon.png resize 1024 1024
+          npx --yes @tauri-apps/cli@2 icon app-icon.png
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Run frontend production build
+        run: npm run build
+
+      - name: Run Rust cargo check
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Windows Tauri installer (NSIS)
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+
+      - name: Upload Windows build artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixo-windows-build
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/Pixo.exe

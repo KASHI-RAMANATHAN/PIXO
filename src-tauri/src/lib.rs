@@ -1598,7 +1598,6 @@ pub fn read_active_screen() -> Result<String, String> {
 
 // === NEW MODULE 11: Coding Agent HTTP Listener (Phase 1) ===
 
-use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::OnceLock;
 
@@ -1648,8 +1647,12 @@ pub fn start_mcp_server_loop(http_port: u16) -> Result<String, String> {
 /// Reads stdin line-by-line and answers a minimal JSON-RPC interface used by
 /// the `pixo-start` tool and its `pixo-run` alias.
 fn run_mcp_server_loop(http_port: u16) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+
     let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
     let mut locked = stdin.lock();
+    let mut out = stdout.lock();
     let mut line = String::new();
     loop {
         line.clear();
@@ -1671,7 +1674,8 @@ fn run_mcp_server_loop(http_port: u16) -> Result<(), String> {
                     "id": null,
                     "error": { "code": -32700, "message": "Parse error" }
                 });
-                let _ = writeln!(locked, "{}", reply);
+                let _ = writeln!(out, "{}", reply);
+                let _ = out.flush();
                 continue;
             }
         };
@@ -1707,7 +1711,8 @@ fn run_mcp_server_loop(http_port: u16) -> Result<(), String> {
             })
         };
 
-        let _ = writeln!(locked, "{}", reply);
+        let _ = writeln!(out, "{}", reply);
+        let _ = out.flush();
     }
 }
 

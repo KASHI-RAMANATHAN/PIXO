@@ -1,7 +1,4 @@
 use serde::Serialize;
-use std::fs;
-use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 use sysinfo::System;
 use tauri::{AppHandle, Emitter};
@@ -44,6 +41,7 @@ fn read_battery_status() -> (Option<u8>, bool, bool) {
 
     #[cfg(target_os = "macos")]
     {
+        use std::process::Command;
         if let Ok(out) = Command::new("pmset").args(["-g", "batt"]).output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -72,6 +70,8 @@ fn read_battery_status() -> (Option<u8>, bool, bool) {
 
     #[cfg(target_os = "linux")]
     {
+        use std::fs;
+        use std::path::Path;
         let root = Path::new("/sys/class/power_supply");
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
