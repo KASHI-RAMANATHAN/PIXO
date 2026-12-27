@@ -402,8 +402,14 @@ export default function App() {
     () => resolveStartupPetConfig('') as PetConfig
   );
   const [viewMode, setViewMode] = useState<'landing' | 'overlay'>(() => (isTauri ? 'overlay' : 'landing'));
-  const [pose, setPose] = useState({ x: 600, y: 420, scaleX: 1, scaleY: 1, facing: -1 });
-  const [viewport, setViewport] = useState({ width: 1280, height: 720 });
+  const [pose, setPose] = useState(() =>
+    isTauri
+      ? { x: 65, y: 128, scaleX: 1, scaleY: 1, facing: -1 }
+      : { x: 600, y: 420, scaleX: 1, scaleY: 1, facing: -1 }
+  );
+  const [viewport, setViewport] = useState(() =>
+    isTauri ? { width: 130, height: 150 } : { width: 1280, height: 720 }
+  );
   const [look, setLook] = useState({ x: 0, y: 0 });
 
   const [paused, setPaused] = useState(false);
@@ -669,12 +675,6 @@ export default function App() {
         if (mounted && normalized) setPetSim(normalized as PetSimState);
       });
       if (isTauri) {
-        const exeName = await getExeFilename();
-        if (mounted && exeName) {
-          setPetConfig(resolveStartupPetConfig(exeName) as PetConfig);
-        }
-      }
-      if (isTauri) {
         const winWidth = Math.max(130, window.innerWidth || 130);
         const winHeight = Math.max(150, window.innerHeight || 150);
         const bottomInset = 22;
@@ -688,6 +688,11 @@ export default function App() {
         sim.isGrounded = true;
         simRef.current = sim;
         setPose({ x: sim.x, y: sim.y, scaleX: 1, scaleY: 1, facing: sim.facing });
+
+        const exeName = await getExeFilename();
+        if (mounted && exeName) {
+          setPetConfig(resolveStartupPetConfig(exeName) as PetConfig);
+        }
       } else {
         const area = await getWorkArea();
         if (!mounted) return;

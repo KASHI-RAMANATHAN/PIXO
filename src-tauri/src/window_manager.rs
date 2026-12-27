@@ -519,7 +519,19 @@ pub fn initialize_window(window: &WebviewWindow) {
     let persisted = load_persisted_position();
     let (cw, ch) = persisted
         .map(|p| collapsed_physical_size_for(&monitors, p))
-        .unwrap_or((COLLAPSED_WIDTH as i32, COLLAPSED_HEIGHT as i32));
+        .unwrap_or_else(|| {
+            let scale = monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| monitors.first())
+                .map(|m| m.scale_factor)
+                .unwrap_or(1.0)
+                .max(0.5);
+            (
+                (COLLAPSED_WIDTH * scale).round() as i32,
+                (COLLAPSED_HEIGHT * scale).round() as i32,
+            )
+        });
 
     let target = rescue_window_position(persisted, cw, ch, &monitors);
     {
@@ -537,6 +549,7 @@ pub fn initialize_window(window: &WebviewWindow) {
         save_persisted_position((x, y));
     }
     let _ = window.set_always_on_top(true);
+    show_window_no_activate(window);
 
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     st.is_transitioning = false;
@@ -829,8 +842,9 @@ fn detect_fullscreen_for_monitor(pet_monitor: Option<&MonitorBounds>) -> bool {
         QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible,
+        GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_STYLE, WS_CAPTION,
+        WS_THICKFRAME,
     };
 
     unsafe {
@@ -869,6 +883,14 @@ fn detect_fullscreen_for_monitor(pet_monitor: Option<&MonitorBounds>) -> bool {
             if is_shell_window_class(&class_name) {
                 return false;
             }
+        }
+
+        // Normal titled/maximized windows (e.g. Chrome/VS Code/Explorer with an auto-hide taskbar)
+        // have DWM resize borders extending past rcMonitor — do not treat them as fullscreen.
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION) == WS_CAPTION;
+        if has_caption && ((style & WS_THICKFRAME) != 0 || IsZoomed(hwnd) != 0) {
+            return false;
         }
 
         let mut win_rc = RECT {
