@@ -25,6 +25,23 @@ pub struct PanicCleanResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PanicCleanPreview {
+    pub ok: bool,
+    pub count: usize,
+    pub folder_tag: String,
+    pub summary: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanicCleanJournal {
+    pub moves: Vec<FileMove>,
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolResult {
     pub ok: bool,
     pub action: String,
@@ -124,6 +141,111 @@ fn unique_dest(folder: &Path, file_name: &str) -> PathBuf {
     candidate
 }
 
+fn journal_file_path() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(".pixo").join("panic_clean_journal.json"))
+}
+
+pub fn load_panic_clean_journal() -> PanicCleanJournal {
+    let Some(path) = journal_file_path() else {
+        return PanicCleanJournal::default();
+    };
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<PanicCleanJournal>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_panic_clean_journal(journal: &PanicCleanJournal) {
+    let Some(path) = journal_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(journal) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn collect_clean_candidates(root_dir: &Path) -> Vec<(PathBuf, String, &'static str)> {
+    let mut items = Vec::new();
+    let Ok(entries) = fs::read_dir(root_dir) else {
+        return items;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        // Avoid moving desktop shortcuts
+        if matches!(ext.to_lowercase().as_str(), "lnk" | "desktop" | "url") {
+            continue;
+        }
+        items.push((path, name.to_string(), category_for_ext(ext)));
+    }
+    items
+}
+
+fn format_category_detail(counts: HashMap<&'static str, usize>, folder_tag: &str) -> String {
+    if counts.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = counts
+        .into_iter()
+        .map(|(k, v)| format!("{}: {}", k, v))
+        .collect();
+    parts.sort();
+    format!("{} ({})", parts.join(" · "), folder_tag)
+}
+
+/// Previews top-level loose files in Downloads & Desktop without moving anything.
+pub fn panic_clean_preview() -> PanicCleanPreview {
+    let dirs = target_clean_dirs();
+    if dirs.is_empty() {
+        return PanicCleanPreview {
+            ok: false,
+            count: 0,
+            folder_tag: String::new(),
+            summary: "Could not locate Downloads or Desktop folders.".to_string(),
+            detail: String::new(),
+        };
+    }
+
+    let folder_tag = today_folder_tag();
+    let mut counts: HashMap<&'static str, usize> = HashMap::new();
+    let mut count = 0usize;
+
+    for (_label, root_dir) in dirs {
+        for (_path, _name, category) in collect_clean_candidates(&root_dir) {
+            *counts.entry(category).or_insert(0) += 1;
+            count += 1;
+        }
+    }
+
+    let detail = format_category_detail(counts, &folder_tag);
+    PanicCleanPreview {
+        ok: true,
+        count,
+        folder_tag,
+        summary: if count == 0 {
+            "Already clean.".to_string()
+        } else {
+            format!("Ready to organize {} files.", count)
+        },
+        detail,
+    }
+}
+
 /// Panic Clean: sweeps top-level loose files in Downloads & Desktop into
 /// dated subfolders (YYYY-MM-DD/Docs, Images, Zips, Installers, Other).
 /// Skips hidden files, directories, symlinks, and .lnk/.desktop shortcuts.
@@ -143,58 +265,37 @@ pub fn panic_clean() -> PanicCleanResult {
     let folder_tag = today_folder_tag();
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
     let mut moves: Vec<FileMove> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
 
     for (_label, root_dir) in dirs {
-        let Ok(entries) = fs::read_dir(&root_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.is_file() || meta.file_type().is_symlink() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.') {
-                continue;
-            }
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            // Avoid moving desktop shortcuts
-            if matches!(ext.to_lowercase().as_str(), "lnk" | "desktop" | "url") {
-                continue;
-            }
-
-            let category = category_for_ext(ext);
+        for (path, name, category) in collect_clean_candidates(&root_dir) {
             let dest_dir = root_dir.join(&folder_tag).join(category);
             if fs::create_dir_all(&dest_dir).is_err() {
+                failed.push(name);
                 continue;
             }
-            let dest_path = unique_dest(&dest_dir, name);
+            let dest_path = unique_dest(&dest_dir, &name);
             if fs::rename(&path, &dest_path).is_ok() {
                 *counts.entry(category).or_insert(0) += 1;
                 moves.push(FileMove {
                     from: path.to_string_lossy().to_string(),
                     to: dest_path.to_string_lossy().to_string(),
                 });
+            } else {
+                failed.push(name);
             }
         }
     }
 
+    if !moves.is_empty() || !failed.is_empty() {
+        save_panic_clean_journal(&PanicCleanJournal {
+            moves: moves.clone(),
+            failed,
+        });
+    }
+
     let moved = moves.len();
-    let detail = if moved == 0 {
-        String::new()
-    } else {
-        let mut parts: Vec<String> = counts
-            .into_iter()
-            .map(|(k, v)| format!("{}: {}", k, v))
-            .collect();
-        parts.sort();
-        format!("{} ({})", parts.join(" · "), folder_tag)
-    };
+    let detail = format_category_detail(counts, &folder_tag);
 
     PanicCleanResult {
         ok: true,
@@ -224,6 +325,7 @@ pub fn undo_panic_clean(moves: Vec<FileMove>) -> ToolResult {
     let canonical_home = fs::canonicalize(&home).unwrap_or(home);
     let mut restored = 0usize;
     let mut cleanup_dirs: Vec<PathBuf> = Vec::new();
+    let mut remaining: Vec<FileMove> = Vec::new();
 
     for mv in moves {
         let src = PathBuf::from(&mv.to);
@@ -232,6 +334,7 @@ pub fn undo_panic_clean(moves: Vec<FileMove>) -> ToolResult {
             continue;
         }
         let Ok(canon_src) = fs::canonicalize(&src) else {
+            remaining.push(mv);
             continue;
         };
         if !canon_src.starts_with(&canonical_home) || !orig.starts_with(&canonical_home) {
@@ -245,6 +348,8 @@ pub fn undo_panic_clean(moves: Vec<FileMove>) -> ToolResult {
         }
         if fs::rename(&src, &orig).is_ok() {
             restored += 1;
+        } else {
+            remaining.push(mv);
         }
     }
 
@@ -254,6 +359,11 @@ pub fn undo_panic_clean(moves: Vec<FileMove>) -> ToolResult {
             let _ = fs::remove_dir(&dir);
         }
     }
+
+    save_panic_clean_journal(&PanicCleanJournal {
+        moves: remaining,
+        failed: Vec::new(),
+    });
 
     ToolResult {
         ok: true,
@@ -521,6 +631,52 @@ pub fn read_clipboard_os() -> String {
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     String::new()
+}
+
+pub fn write_clipboard_os(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = Command::new("clip.exe");
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("pbcopy");
+
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xclip");
+        c.args(["-selection", "clipboard"]);
+        c
+    };
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        let Ok(mut child) = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_err() {
+                let _ = child.wait();
+                return false;
+            }
+        } else {
+            let _ = child.wait();
+            return false;
+        }
+        return child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = text;
+        false
+    }
 }
 
 pub fn open_url_os(url: &str) -> Result<(), String> {

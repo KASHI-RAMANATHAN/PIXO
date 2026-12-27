@@ -1085,8 +1085,9 @@ export async function generateDeliverable(kind, filename, content) {
     return { ok: false, simulated: false, error: `Unknown deliverable kind: ${safeKind}. Supported: csv, slides, doc, md` };
   }
 
+  const invoke = getInvoke();
   // In browser (simulated) mode, show the planned output.
-  if (!getInvoke()) {
+  if (!invoke) {
     const ext = safeKind === 'doc' ? 'docx' : safeKind === 'slides' ? 'html' : safeKind === 'md' ? 'md' : 'csv';
     const name = safeFilename.endsWith('.' + ext) ? safeFilename : `${safeFilename}.${ext}`;
     return {

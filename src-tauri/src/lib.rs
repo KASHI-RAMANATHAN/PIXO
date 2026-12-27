@@ -624,7 +624,11 @@ fn sanitize_note_filename(raw: &str) -> String {
 
 /// Saves generated plain text into `~/Desktop/DeskPet-Notes/<filename>.txt` and launches
 /// the OS native text editor (Notepad on Windows, TextEdit on macOS).
-pub fn open_text_in_editor(filename: String, content: String) -> Result<String, String> {
+pub fn open_text_in_editor(
+    filename: String,
+    content: String,
+    overwrite: Option<bool>,
+) -> Result<String, String> {
     let home = user_home_dir().ok_or_else(|| "Could not locate home directory.".to_string())?;
     let notes_dir = home.join("Desktop").join("DeskPet-Notes");
     fs::create_dir_all(&notes_dir)
@@ -635,6 +639,9 @@ pub fn open_text_in_editor(filename: String, content: String) -> Result<String, 
     if has_parent_traversal(&safe_path) || !safe_path.starts_with(&notes_dir) {
         return Err("Invalid note path.".to_string());
     }
+    if safe_path.exists() && !overwrite.unwrap_or(false) {
+        return Err(format!("OVERWRITE_CONFIRM:{}", safe_path.to_string_lossy()));
+    }
 
     fs::write(&safe_path, content.as_bytes())
         .map_err(|e| format!("Could not save note file: {}", e))?;
@@ -644,7 +651,13 @@ pub fn open_text_in_editor(filename: String, content: String) -> Result<String, 
         Command::new("notepad.exe")
             .arg(&safe_path)
             .spawn()
-            .map_err(|e| format!("Could not launch Notepad: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "EDITOR_OPEN_FAILED:{}:Could not launch Notepad: {}",
+                    safe_path.to_string_lossy(),
+                    e
+                )
+            })?;
     }
 
     #[cfg(target_os = "macos")]
@@ -653,13 +666,26 @@ pub fn open_text_in_editor(filename: String, content: String) -> Result<String, 
             .args(["-a", "TextEdit"])
             .arg(&safe_path)
             .spawn()
-            .map_err(|e| format!("Could not launch TextEdit: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "EDITOR_OPEN_FAILED:{}:Could not launch TextEdit: {}",
+                    safe_path.to_string_lossy(),
+                    e
+                )
+            })?;
     }
 
     #[cfg(target_os = "linux")]
     {
-        if Command::new("xdg-open").arg(&safe_path).spawn().is_err() {
-            let _ = Command::new("gedit").arg(&safe_path).spawn();
+        if let Err(e) = Command::new("xdg-open").arg(&safe_path).spawn() {
+            if let Err(e2) = Command::new("gedit").arg(&safe_path).spawn() {
+                return Err(format!(
+                    "EDITOR_OPEN_FAILED:{}:Could not launch editor ({}; {})",
+                    safe_path.to_string_lossy(),
+                    e,
+                    e2
+                ));
+            }
         }
     }
 
@@ -946,9 +972,18 @@ fn extract_docx_plain_text(path: &Path) -> String {
     String::new()
 }
 
-/// Reads plain text from a local `.pdf`, `.docx`, `.txt`, or `.md` file
-/// (used by compound commands such as `find X and summarize it`).
-pub fn read_local_document(path: String) -> Result<String, String> {
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailedDocumentResult {
+    pub text: String,
+    pub encoding: String,
+    pub lossy: bool,
+    pub is_multi_page_pdf: bool,
+    pub truncated: bool,
+}
+
+/// Reads plain text plus encoding/truncation metadata from a local `.pdf`, `.docx`, `.txt`, or `.md` file.
+pub fn read_local_document_detailed(path: String) -> Result<DetailedDocumentResult, String> {
     let safe_path = validate_allowed_user_path(&path)?;
     if !safe_path.is_file() {
         return Err("File not found.".to_string());
@@ -958,25 +993,51 @@ pub fn read_local_document(path: String) -> Result<String, String> {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let raw = match ext.as_str() {
-        "pdf" => extract_pdf_plain_text(&safe_path).0,
-        "docx" => extract_docx_plain_text(&safe_path),
+    let (raw, is_multi_page_pdf, lossy, byte_truncated) = match ext.as_str() {
+        "pdf" => {
+            let (text, multi) = extract_pdf_plain_text(&safe_path);
+            (text, multi, false, false)
+        }
+        "docx" => (extract_docx_plain_text(&safe_path), false, false, false),
         "txt" | "md" | "markdown" => {
-            let bytes = fs::read(&safe_path).unwrap_or_default();
-            let capped = if bytes.len() > 512 * 1024 {
+            let bytes = fs::read(&safe_path).map_err(|e| format!("Could not read file: {}", e))?;
+            let byte_trunc = bytes.len() > 512 * 1024;
+            let capped = if byte_trunc {
                 &bytes[..512 * 1024]
             } else {
                 &bytes[..]
             };
-            String::from_utf8_lossy(capped).to_string()
+            let is_lossy = std::str::from_utf8(capped).is_err();
+            (
+                String::from_utf8_lossy(capped).to_string(),
+                false,
+                is_lossy,
+                byte_trunc,
+            )
         }
         _ => return Err("Only .pdf, .docx, .txt, and .md files can be read.".to_string()),
     };
-    let (normalized, _truncated) = normalize_plain_text(&raw, MAX_SCREEN_TEXT_CHARS);
+    let (normalized, norm_truncated) = normalize_plain_text(&raw, MAX_SCREEN_TEXT_CHARS);
     if normalized.is_empty() {
         return Err("Could not extract text from this file.".to_string());
     }
-    Ok(normalized)
+    Ok(DetailedDocumentResult {
+        text: normalized,
+        encoding: if lossy {
+            "UTF-8 (lossy)".to_string()
+        } else {
+            "UTF-8".to_string()
+        },
+        lossy,
+        is_multi_page_pdf,
+        truncated: byte_truncated || norm_truncated,
+    })
+}
+
+/// Reads plain text from a local `.pdf`, `.docx`, `.txt`, or `.md` file
+/// (used by compound commands such as `find X and summarize it`).
+pub fn read_local_document(path: String) -> Result<String, String> {
+    read_local_document_detailed(path).map(|d| d.text)
 }
 
 fn read_accessibility_text_os() -> String {
@@ -1435,6 +1496,73 @@ fn walk_find_dir_limited(
 
 // === NEW MODULE 8: Read Local File ===
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChunkResult {
+    pub text: String,
+    pub offset: usize,
+    pub next_offset: usize,
+    pub has_more: bool,
+    pub total_chars: usize,
+    pub encoding: String,
+    pub lossy: bool,
+}
+
+/// Reads a UTF-8 char-safe 6,000-character chunk of a text/code/markdown file starting at `offset`.
+pub fn read_local_file_chunk(path: String, offset: usize) -> Result<FileChunkResult, String> {
+    let safe_path = validate_allowed_user_path(&path)?;
+    if !safe_path.is_file() {
+        return Err("File not found.".to_string());
+    }
+
+    let ext = safe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let allowed_ext = [
+        "txt", "md", "markdown", "js", "ts", "jsx", "tsx", "html", "css", "json", "xml", "yaml",
+        "yml", "py", "rs", "c", "cpp", "h", "java", "rb", "go", "sh", "bat", "ps1",
+    ];
+    if !allowed_ext.contains(&ext.as_str()) {
+        return Err(format!(
+            "Cannot read .{} files. Only text/code files are supported.",
+            ext
+        ));
+    }
+
+    let bytes = fs::read(&safe_path).map_err(|e| format!("Could not read file: {}", e))?;
+    let max_bytes = 2 * 1024 * 1024;
+    let capped = if bytes.len() > max_bytes {
+        &bytes[..max_bytes]
+    } else {
+        &bytes[..]
+    };
+    let lossy = std::str::from_utf8(capped).is_err();
+    let full_text = String::from_utf8_lossy(capped);
+
+    let total_chars = full_text.chars().count();
+    let start = offset.min(total_chars);
+    let chunk_size = 6000;
+    let end = (start + chunk_size).min(total_chars);
+    let chunk: String = full_text.chars().skip(start).take(end - start).collect();
+
+    Ok(FileChunkResult {
+        text: chunk,
+        offset: start,
+        next_offset: end,
+        has_more: end < total_chars,
+        total_chars,
+        encoding: if lossy {
+            "UTF-8 (lossy)".to_string()
+        } else {
+            "UTF-8".to_string()
+        },
+        lossy,
+    })
+}
+
 /// Reads text/code/markdown files (up to 6,000 chars) and returns the content.
 pub fn read_local_file(path: String) -> Result<String, String> {
     let safe_path = validate_allowed_user_path(&path)?;
@@ -1449,7 +1577,7 @@ pub fn read_local_file(path: String) -> Result<String, String> {
         .to_lowercase();
 
     // Allow reading text-based files
-    let allowed_ext = ["txt", "md", "markdown", "js", "ts", "jsx", "tsx", "html", "css", "json", "xml", "yaml", "yml", "py", "rs", "c", "cpp", "h", "java", "rb", "go", "rs", "sh", "bat", "ps1"];
+    let allowed_ext = ["txt", "md", "markdown", "js", "ts", "jsx", "tsx", "html", "css", "json", "xml", "yaml", "yml", "py", "rs", "c", "cpp", "h", "java", "rb", "go", "sh", "bat", "ps1"];
     if !allowed_ext.contains(&ext.as_str()) {
         return Err(format!("Cannot read .{} files. Only text/code files are supported.", ext));
     }
@@ -1463,7 +1591,6 @@ pub fn read_local_file(path: String) -> Result<String, String> {
     };
 
     let text = String::from_utf8_lossy(capped).to_string();
-    let truncated = bytes.len() > max_chars * 4;
 
     let mut lines: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -1615,8 +1742,7 @@ pub fn mcp_server_url() -> Option<String> {
     MCP_URL_STORE.get().cloned()
 }
 
-/// Spawns the MCP stdin/stdout loop in the background and records its URL.
-pub fn start_mcp_server_loop(http_port: u16) -> Result<String, String> {
+fn record_mcp_state(http_port: u16) -> Result<String, String> {
     let dir = user_home_dir()
         .ok_or_else(|| "Could not locate home directory.".to_string())?
         .join(".pixo");
@@ -1636,10 +1762,13 @@ pub fn start_mcp_server_loop(http_port: u16) -> Result<String, String> {
 
     MCP_URL_STORE.set(url.clone()).ok();
     MCP_RUNNING.store(true, Ordering::SeqCst);
+    Ok(url)
+}
 
-    // Run the JSON-RPC loop on the current thread; the Tauri command returns
-    // immediately after storing the URL, and the loop continues via a detached
-    // spawn in the command wrapper below.
+/// Runs the MCP stdin/stdout JSON-RPC loop and records its URL.
+/// Invoked headlessly by `main.rs` when launched with `--pixo-mcp <port>`.
+pub fn start_mcp_server_loop(http_port: u16) -> Result<String, String> {
+    let url = record_mcp_state(http_port)?;
     let _ = run_mcp_server_loop(http_port);
     Ok(url)
 }
@@ -3919,6 +4048,16 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub fn panic_clean_preview() -> super::pet_tools::PanicCleanPreview {
+        super::pet_tools::panic_clean_preview()
+    }
+
+    #[tauri::command]
+    pub fn get_panic_clean_journal() -> super::pet_tools::PanicCleanJournal {
+        super::pet_tools::load_panic_clean_journal()
+    }
+
+    #[tauri::command]
     pub fn undo_panic_clean(
         moves: Vec<super::pet_tools::FileMove>,
     ) -> super::pet_tools::ToolResult {
@@ -3956,13 +4095,30 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub fn write_clipboard_text(text: String) -> bool {
+        super::pet_tools::write_clipboard_os(&text)
+    }
+
+    #[tauri::command]
     pub fn search_user_files(query: String) -> Vec<super::FileSearchResult> {
         super::search_user_files(query)
     }
 
     #[tauri::command]
+    pub fn cancel_file_search() {
+        super::finder::cancel_search();
+    }
+
+    #[tauri::command]
     pub fn read_local_document(path: String) -> Result<String, String> {
         super::read_local_document(path)
+    }
+
+    #[tauri::command]
+    pub fn read_local_document_detailed(
+        path: String,
+    ) -> Result<super::DetailedDocumentResult, String> {
+        super::read_local_document_detailed(path)
     }
 
     #[tauri::command]
@@ -3995,8 +4151,12 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn open_text_in_editor(filename: String, content: String) -> Result<String, String> {
-        super::open_text_in_editor(filename, content)
+    pub fn open_text_in_editor(
+        filename: String,
+        content: String,
+        overwrite: Option<bool>,
+    ) -> Result<String, String> {
+        super::open_text_in_editor(filename, content, overwrite)
     }
 
     #[tauri::command]
@@ -4022,6 +4182,14 @@ pub mod commands {
     #[tauri::command]
     pub fn read_local_file(path: String) -> Result<String, String> {
         super::read_local_file(path)
+    }
+
+    #[tauri::command]
+    pub fn read_local_file_chunk(
+        path: String,
+        offset: usize,
+    ) -> Result<super::FileChunkResult, String> {
+        super::read_local_file_chunk(path, offset)
     }
 
     #[tauri::command]
@@ -4267,54 +4435,42 @@ process.stdout.write(JSON.stringify({ status: 'ready', port: 47621 }) + '\n');
     #[tauri::command]
     pub fn start_mcp_server() -> Result<String, String> {
         use std::process::Stdio;
+        use std::sync::atomic::Ordering;
 
-        let port = {
-            #[cfg(target_os = "windows")]
-            {
-                let p: u16 = std::env::var("PIXO_MCP_PORT")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(47621);
-                p
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let p: u16 = std::env::var("PIXO_MCP_PORT")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(47621);
-                p
-            }
-        };
+        let port: u16 = std::env::var("PIXO_MCP_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(47621);
 
-        // Idempotent start: if a MCP loop is already recorded, return its URL.
-        if super::MCP_RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
-            return super::mcp_server_url()
-                .ok_or_else(|| "MCP server state lost".to_string());
+        // Idempotent start with dead-child cleanup so restarts work cleanly.
+        let mut slot = super::MCP_SERVER_LOCK.lock().map_err(|e| e.to_string())?;
+        if let Some(child) = slot.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {
+                    return super::mcp_server_url()
+                        .ok_or_else(|| "MCP server already running".to_string());
+                }
+                _ => {
+                    *slot = None;
+                    super::MCP_RUNNING.store(false, Ordering::SeqCst);
+                }
+            }
         }
 
-        // Take the server slot so a second start does not spawn a second loop.
-        {
-            let mut slot = super::MCP_SERVER_LOCK.lock().map_err(|e| e.to_string())?;
-            if slot.is_some() {
-                return super::mcp_server_url()
-                    .ok_or_else(|| "MCP server already running".to_string());
-            }
-            let child = {
-                let exe_path = std::env::current_exe()
-                    .map_err(|e| format!("Could not locate current executable: {}", e))?;
-                let mut cmd = std::process::Command::new(exe_path);
-                cmd.arg("--pixo-mcp");
-                cmd.arg(port.to_string());
-                cmd.stdin(Stdio::piped());
-                cmd.stdout(Stdio::null());
-                cmd.stderr(Stdio::null());
-                cmd.spawn().map_err(|e| format!("Could not start MCP server: {}", e))?
-            };
-            *slot = Some(child);
-        }
+        let exe_path = std::env::current_exe()
+            .map_err(|e| format!("Could not locate current executable: {}", e))?;
+        let mut cmd = std::process::Command::new(exe_path);
+        cmd.arg("--pixo-mcp");
+        cmd.arg(port.to_string());
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not start MCP server: {}", e))?;
+        *slot = Some(child);
 
-        super::start_mcp_server_loop(port)
+        super::record_mcp_state(port)
     }
 
     #[tauri::command]
@@ -4489,14 +4645,19 @@ pub fn run() {
             commands::get_fullscreen_status,
             commands::get_exe_filename,
             commands::panic_clean,
+            commands::panic_clean_preview,
+            commands::get_panic_clean_journal,
             commands::undo_panic_clean,
             commands::get_media_status,
             commands::open_safe_url,
             commands::launch_workspace,
             commands::run_safe_macro,
             commands::read_clipboard_text,
+            commands::write_clipboard_text,
             commands::search_user_files,
+            commands::cancel_file_search,
             commands::read_local_document,
+            commands::read_local_document_detailed,
             commands::open_local_path,
             commands::reveal_local_path,
             commands::get_default_projects_dir,
@@ -4508,6 +4669,7 @@ pub fn run() {
             commands::open_url_or_app,
             commands::find_local_files,
             commands::read_local_file,
+            commands::read_local_file_chunk,
             commands::scaffold_and_open_vscode,
             commands::read_active_screen,
             commands::toggle_keep_awake,
