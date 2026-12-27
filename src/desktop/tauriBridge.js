@@ -1410,3 +1410,22 @@ export async function collapseWindow() {
     return { ok: false, simulated: false, error: String(err || 'Could not collapse window.') };
   }
 }
+
+// ---------------------------------------------------------------------------
+// PIXO Intelligence Gateway (Rust preprocessing before online model requests)
+// No local LLM. Returns null outside Tauri so the JS gateway fallback runs.
+// ---------------------------------------------------------------------------
+
+export async function prepareModelRequestNative(payload = {}) {
+  const invoke = getInvoke();
+  if (!invoke) return null;
+  try {
+    const res = await invoke('prepare_model_request', { payload });
+    if (res && typeof res === 'object' && typeof res.input === 'string') {
+      return res;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

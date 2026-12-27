@@ -34,7 +34,6 @@ fn read_cursor_point(window: &WebviewWindow) -> Result<(i32, i32), String> {
 }
 
 /// Samples the exact 1x1 pixel under the current cursor coordinates via `xcap`.
-#[tauri::command]
 pub async fn pick_screen_color(window: WebviewWindow) -> Result<PickedColor, String> {
     let (cx, cy) = read_cursor_point(&window)?;
 
@@ -42,10 +41,16 @@ pub async fn pick_screen_color(window: WebviewWindow) -> Result<PickedColor, Str
         let monitor = Monitor::from_point(cx, cy)
             .map_err(|e| format!("Screen lookup failed at ({}, {}): {}", cx, cy, e))?;
 
-        let mon_x = monitor.x();
-        let mon_y = monitor.y();
-        let mon_w = monitor.width().max(1);
-        let mon_h = monitor.height().max(1);
+        let mon_x = monitor.x().map_err(|e| format!("Screen x lookup failed: {e}"))?;
+        let mon_y = monitor.y().map_err(|e| format!("Screen y lookup failed: {e}"))?;
+        let mon_w = monitor
+            .width()
+            .map_err(|e| format!("Screen width lookup failed: {e}"))?
+            .max(1);
+        let mon_h = monitor
+            .height()
+            .map_err(|e| format!("Screen height lookup failed: {e}"))?
+            .max(1);
 
         let image = monitor
             .capture_image()

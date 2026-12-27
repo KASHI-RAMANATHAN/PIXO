@@ -7,3 +7,5 @@ coverage/
 .env*
 !.env.example
 memory_test*.db
+target/
+src-tauri/target/

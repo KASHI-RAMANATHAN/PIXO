@@ -46,6 +46,11 @@ import {
 } from './utils/commandAst';
 import { assembleContextPackage, buildLocalContextString } from './utils/contextPackage';
 import { salienceGateCall, computeSalience, shouldCallCloud } from './utils/salienceGate';
+import { runAgentTurn } from './agent/agentRuntime';
+import { loadAgentState } from './agent/conversationState';
+import { recordModelUsage } from './state/tokenMeter';
+import { recordRouting } from './state/routingStats';
+import { getStore } from './state/memoryStore';
 import { detectClipboardTool } from './utils/clipboardTools';
 import { runPetAssist, runAiRoute, looksLikeResume, resolveProxyUrl } from './utils/aiClient';
 import { MAX_ARTICLE_CHARS, matchSummarizeCommand, summarizeWebpageOrScreen } from './utils/pageSummarizer';
@@ -305,6 +310,7 @@ interface PendingConfirm {
   toolId: string;
   label: string;
   warning: string;
+  resolve?: (allowed: boolean) => void;
 }
 
 interface MediaStatus {
@@ -1167,6 +1173,15 @@ export default function App() {
     };
   }, [isTauri, pillOpen, clipboardAlert, toast, downloadNotice, notepadPreview, forceClickThrough]);
 
+  // Online-LLM-first agent: preload local memory for gateway retrieval.
+  useEffect(() => {
+    try {
+      void getStore().loadAll().catch(() => {});
+    } catch {
+      // Local memory is optional.
+    }
+  }, []);
+
   // Vibe Sync media status: Rust SMTC watcher emits events only on change (no 5s polling).
   useEffect(() => {
     if (!isTauri || !vibeSyncActive) return;
@@ -1364,14 +1379,14 @@ export default function App() {
         const offlineMsg = getOfflineAiReply(petConfig.vibe, petConfig.petName);
         setResult({
           kind: 'info',
-          badge: 'OFFLINE • LOCAL TOOLS READY',
+          badge: 'OFFLINE • ONLINE AI NEEDED',
           headline: 'Cloud brain napping (Offline)',
           bullets: [offlineMsg],
           fixSnippet: '',
         });
         setActiveTab('home');
         setPillOpen(true);
-        say('default', { message: offlineMsg }, { badge: 'OFFLINE • LOCAL READY', ms: 5200 });
+        say('default', { message: offlineMsg }, { badge: 'OFFLINE • LOCAL TOOLS READY', ms: 5200 });
         return;
       }
 
@@ -1544,12 +1559,12 @@ export default function App() {
           const offlineMsg = getOfflineAiReply(petConfig.vibe, petConfig.petName);
           setResult({
             kind: 'info',
-            badge: 'OFFLINE • LOCAL TOOLS READY',
+            badge: 'OFFLINE • ONLINE AI NEEDED',
             headline: 'Cloud brain napping (Offline)',
             bullets: [offlineMsg],
             fixSnippet: '',
           });
-          say('default', { message: offlineMsg }, { badge: 'OFFLINE • LOCAL READY', ms: 5200 });
+          say('default', { message: offlineMsg }, { badge: 'OFFLINE • LOCAL TOOLS READY', ms: 5200 });
           return;
         }
         const msg = err instanceof Error && err.message ? err.message : 'Could not complete that right now.';
@@ -1573,7 +1588,7 @@ export default function App() {
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 15000);
       
-      const gateResult = await salienceGateCall({
+      const gateResult: any = await salienceGateCall({
         query: q,
         command: '',
         context: {
@@ -1587,10 +1602,42 @@ export default function App() {
       });
       
       window.clearTimeout(timeoutId);
-      
-      // If cloud was skipped, show the skip message
+
+      // Phase A: local fallbacks (cache / local memory / local model) - zero tokens.
+      if (gateResult.result && (gateResult.usedCache || gateResult.usedLocalModel || gateResult.usedLocalMemory)) {
+        const reply = String(gateResult.result.reply || '').trim() || 'Done.';
+        const source = gateResult.result.source || (gateResult.usedCache ? 'cache' : gateResult.usedLocalModel ? 'local_model' : 'local_memory');
+        const badge =
+          source === 'cache'
+            ? 'CACHED • 0 TOKENS'
+            : source === 'local_model'
+              ? 'LOCAL MODEL • 0 TOKENS'
+              : 'LOCAL MEMORY • 0 TOKENS';
+        const headline =
+          source === 'cache'
+            ? 'Cached answer'
+            : source === 'local_model'
+              ? 'Free Brain (local)'
+              : 'From local memory';
+        setResult({
+          kind: 'answer',
+          badge,
+          headline,
+          bullets: [reply],
+          fixSnippet: '',
+        });
+        flashSuccess('default', { message: reply }, { badge, ms: 5000 });
+        return;
+      }
+
+      // If cloud was skipped and no local fallback matched, show the honest skip message.
       if (!gateResult.called) {
-        const msg = gateResult.message;
+        const msg = gateResult.message || {
+          kind: 'info',
+          badge: 'LOCAL • 0 TOKENS',
+          headline: 'Kept this local',
+          detail: 'Handled without the cloud.',
+        };
         setResult({
           kind: msg.kind || 'info',
           badge: msg.badge || 'LOCAL',
@@ -1601,39 +1648,39 @@ export default function App() {
         flashSuccess('default', { message: msg.detail }, { badge: msg.badge || 'LOCAL', ms: 4000 });
         return;
       }
-      
-      // If cloud call failed (offline, unreachable), show error
+
+      // If cloud call failed (offline, unreachable) and no local fallback matched, show error.
       if (gateResult.result === null && gateResult.error) {
         const msg =
           gateResult.error?.name === 'AbortError'
             ? 'Router timed out after 15 seconds.'
             : gateResult.error instanceof Error && gateResult.error.message
               ? gateResult.error.message
-              : 'Could not route that request.';
+              : gateResult.message?.detail || 'Could not route that request.';
         setResult({
           kind: 'error',
-          badge: 'AI ROUTE',
+          badge: gateResult.error?.isOffline ? 'OFFLINE • LOCAL TOOLS READY' : 'AI ROUTE',
           headline: msg,
           bullets: [msg],
           fixSnippet: '',
         });
         return;
       }
-      
-      // Cloud call succeeded — use the result
-      const route = gateResult.result;
+
+      // Cloud call succeeded - use the result with a subtle source badge.
+      const route: any = gateResult.result;
+      const routeBadge = gateResult.source === 'escalated' ? 'AI' : 'FREE CASCADE';
 
       if (route?.type === 'answer') {
-        // FIX: Render the actual reply text, not "Done"
         const reply = route.reply || 'Done.';
         setResult({
           kind: 'answer',
-          badge: 'AI',
-          headline: 'AI Response',
+          badge: routeBadge,
+          headline: gateResult.source === 'escalated' ? 'AI Response' : 'Free cascade response',
           bullets: [reply],
           fixSnippet: '',
         });
-        flashSuccess('default', { message: reply }, { badge: 'AI', ms: 5000 });
+        flashSuccess('default', { message: reply }, { badge: routeBadge, ms: 5000 });
         return;
       }
 
@@ -1645,12 +1692,12 @@ export default function App() {
         if (steps.length === 0) {
           setResult({
             kind: 'answer',
-            badge: 'AI',
-            headline: 'AI Response',
+            badge: routeBadge,
+            headline: gateResult.source === 'escalated' ? 'AI Response' : 'Free cascade response',
             bullets: [reply],
             fixSnippet: '',
           });
-          flashSuccess('default', { message: reply }, { badge: 'AI', ms: 5000 });
+          flashSuccess('default', { message: reply }, { badge: routeBadge, ms: 5000 });
           return;
         }
 
@@ -1971,12 +2018,12 @@ export default function App() {
         // Show final result after all actions completed
         setResult({
           kind: 'answer',
-          badge: 'AI',
+          badge: routeBadge,
           headline: 'Done',
           bullets: [reply],
           fixSnippet: notepadContent || readContent || screenContent || '',
         });
-        flashSuccess('default', { message: reply }, { badge: 'AI', ms: 5000 });
+        flashSuccess('default', { message: reply }, { badge: routeBadge, ms: 5000 });
         return;
       }
 
@@ -3046,6 +3093,169 @@ export default function App() {
   );
 
   // Natural language command submit (token-tree parser ALWAYS runs BEFORE AI)
+  const handleAgentCommand = useCallback(
+    async (q: string) => {
+      soundSynth.playClick();
+      startExecuting();
+      setActiveTab('home');
+      setPillOpen(true);
+      setResult({
+        kind: 'info',
+        badge: 'AI · PLANNING',
+        headline: 'Thinking...',
+        bullets: ['Sending a compact request to the online planner.'],
+        fixSnippet: '',
+      });
+
+      const usageTotals = { input: 0, output: 0 };
+
+      const formatStepBullet = (entry: any) => {
+        const out = entry?.output || {};
+        const tool = entry?.tool || 'step';
+        if (!entry?.ok) return `${tool}: ${entry?.error || 'failed'}`;
+        if (tool === 'write_notepad') {
+          return `Saved note: ${out.filename || out.path || 'note'}${out.editorOpened === false ? ' (saved, editor did not open)' : ''}`;
+        }
+        if (tool === 'write_file') return `Wrote file: ${out.path || 'file'}`;
+        if (tool === 'scaffold_project') {
+          return `Created project: ${out.projectPath || 'project'} (${Array.isArray(out.files) ? out.files.length : 0} files)`;
+        }
+        if (tool === 'open_url' || tool === 'open_path' || tool === 'open_app') {
+          return `Opened: ${out.url || out.path || out.app || 'target'}`;
+        }
+        if (tool === 'web_search') {
+          return `Found ${out.count ?? (Array.isArray(out.items) ? out.items.length : 0)} web results`;
+        }
+        if (tool === 'pick_best') return `Picked: ${out.title || out.url || 'result'}`;
+        if (tool === 'generate') return 'Prepared text with the online model';
+        if (tool === 'read_screen' || tool === 'read_clipboard' || tool === 'read_file' || tool === 'read_page') {
+          return `Read ${typeof out.text === 'string' ? `${out.text.length} chars` : 'content'}`;
+        }
+        if (tool === 'find_file') return `Found ${out.count ?? 0} local file(s)`;
+        if (tool === 'deliverable') return `Generated ${out.kind || 'file'}: ${out.path || out.filename || ''}`;
+        if (tool === 'run_macro') return out.summary || `Ran ${out.macroId || 'macro'}`;
+        return `${tool} done`;
+      };
+
+      const resolvePermission = (req: any) =>
+        new Promise<boolean>((resolve) => {
+          setPendingConfirm({
+            toolId: 'agent_action',
+            label: req?.title || 'Allow this action?',
+            warning: req?.detail || 'PIXO needs your permission to continue.',
+            resolve,
+          });
+          setActiveTab('home');
+          setPillOpen(true);
+        });
+
+      try {
+        const outcome: any = await runAgentTurn({
+          input: q,
+          state: loadAgentState(),
+          permission: resolvePermission,
+          onUsage: (usage: any, meta: any) => {
+            if (!usage) return;
+            usageTotals.input += Number(usage.inputTokens) || 0;
+            usageTotals.output += Number(usage.outputTokens) || 0;
+            recordModelUsage(usage, meta);
+            if (!proState.active && !byokState.active) {
+              const est =
+                Number(usage.totalTokens) ||
+                (Number(usage.inputTokens) || 0) + (Number(usage.outputTokens) || 0);
+              if (est > 0) recordTokens(Math.min(est, 4000));
+            }
+          },
+          onEvent: (ev: any) => {
+            if (ev?.type === 'step_start') {
+              setResult({
+                kind: 'info',
+                badge: 'AI · ONLINE',
+                headline: `Step ${ev.index + 1}/${ev.total}: ${ev.step?.tool || 'action'}`,
+                bullets: ['Running the planned action...'],
+                fixSnippet: '',
+              });
+            } else if (ev?.type === 'step_done' && ev.ok === false && ev.cancelled) {
+              setPendingConfirm(null);
+            }
+          },
+        });
+        setPendingConfirm(null);
+        stopExecuting();
+
+        const providerLabel = String(outcome.provider || '').toUpperCase();
+        const totalTokens = usageTotals.input + usageTotals.output;
+        const tokenLabel = totalTokens > 0 ? `${totalTokens} tok` : '';
+        const badge = ['AI', providerLabel || 'ONLINE', tokenLabel].filter(Boolean).join(' · ');
+
+        if (outcome.ok) {
+          const stepBullets = (outcome.steps || []).filter((s: any) => s.ok).map(formatStepBullet);
+          const bullets =
+            outcome.type === 'answer'
+              ? [outcome.reply]
+              : [outcome.reply, ...stepBullets.slice(0, 6)].filter(Boolean);
+          const lastContent = (outcome.steps || [])
+            .filter((s: any) => s.ok && s.output && typeof s.output.content === 'string')
+            .map((s: any) => s.output.content)
+            .pop();
+          setResult({
+            kind: outcome.type === 'answer' ? 'answer' : 'success',
+            badge,
+            headline:
+              outcome.type === 'answer'
+                ? 'Online AI answer'
+                : outcome.repaired
+                  ? 'Done (recovered)'
+                  : 'Done',
+            bullets: bullets.length ? bullets.slice(0, 8) : ['Done.'],
+            fixSnippet: lastContent ? String(lastContent).slice(0, 4000) : '',
+          });
+          flashSuccess('default', { message: String(outcome.reply || 'Done.') }, { badge, ms: 5000 });
+          recordRouting(byokState.active || proState.active ? 'escalated' : 'freeCascade');
+          return;
+        }
+
+        if (outcome.cancelled) {
+          setResult({
+            kind: 'info',
+            badge,
+            headline: 'Cancelled',
+            bullets: [outcome.reply || 'You cancelled that action.'],
+            fixSnippet: '',
+          });
+          say('default', { message: outcome.reply || 'Cancelled.' }, { badge: 'CANCELLED', ms: 3600 });
+          return;
+        }
+
+        setResult({
+          kind: 'error',
+          badge: badge.includes('ONLINE') ? badge : `${badge || 'AI'} · ERROR`,
+          headline: outcome.code === 'offline' ? 'Online AI is offline' : 'Could not finish that request',
+          bullets: [
+            outcome.error || 'Online AI request failed.',
+            ...(outcome.steps || []).filter((s: any) => s.ok).map(formatStepBullet),
+          ],
+          fixSnippet: '',
+        });
+        say('error', { message: outcome.error || 'Online AI request failed.' }, { badge: 'AI ERROR' });
+      } catch (err: any) {
+        setPendingConfirm(null);
+        stopExecuting();
+        const msg = err instanceof Error && err.message ? err.message : 'Could not finish that request.';
+        setResult({
+          kind: 'error',
+          badge: 'AI · ERROR',
+          headline: 'Could not finish that request',
+          bullets: [msg],
+          fixSnippet: '',
+        });
+        say('error', { message: msg });
+      }
+    },
+    [proState.active, byokState.active, startExecuting, stopExecuting, flashSuccess, say, setPillOpen]
+  );
+
+  // Online-LLM-first submit: every new user request goes through the online LLM.
   const handleSubmitCommand = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
@@ -3053,414 +3263,9 @@ export default function App() {
       if (!q) return;
       void notePetInteraction();
       setCommand('');
-
-      // Tokenize and execute fast 0-token commands immediately
-      const token = tokenizeCommand(q);
-      const fastResult = await executeFastCommand(token);
-      if (fastResult.executed) {
-        soundSynth.playClick();
-        
-        // Handle fast command results
-        if (fastResult.type === 'creator') {
-        soundSynth.playClick();
-        if (proState.active) {
-          handleDeactivateLicense();
-          setResult({
-            kind: 'info',
-            badge: '0 TOKENS • LOCAL',
-            headline: 'Pro mode OFF',
-            bullets: ['Reverted to Free plan.'],
-            fixSnippet: '',
-          });
-          flashSuccess('default', { message: 'Pro mode OFF.' }, { badge: '0 TOKENS • LOCAL', ms: 3000 });
-        } else {
-          setResult({
-            kind: 'info',
-            badge: '0 TOKENS • LOCAL',
-            headline: 'Enter a Pro license key',
-            bullets: [
-              'Open Settings and activate a valid Pro license key. Hardcoded bypass keys are disabled.',
-            ],
-            fixSnippet: '',
-          });
-          setActiveTab('settings');
-        }
-        return;
-      }
-
-      // Handle panic clean and locked in (continue from fast command check above)
-        if (fastResult.type === 'panic_clean') {
-          await handlePanicClean();
-          return;
-        }
-
-        if (fastResult.type === 'locked_in') {
-          handleToggleLockedIn();
-          return;
-        }
-
-        if (fastResult.type === 'open_web' && fastResult.url) {
-          const opened = await openViaOpener(fastResult.url);
-          if (!opened) {
-            setResult({
-              kind: 'error',
-              badge: '0 TOKENS • LOCAL',
-              headline: 'Browser not found',
-              bullets: ['Could not open the link. Check that a default browser is set.'],
-              fixSnippet: '',
-            });
-            return;
-          }
-          setResult({
-            kind: 'local',
-            badge: '0 TOKENS • LOCAL',
-            headline: `Opened ${fastResult.label}`,
-            bullets: [fastResult.label],
-            fixSnippet: '',
-          });
-          flashSuccess('default', { message: `Opened ${fastResult.label} in your browser.` }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
-          void recordLocalAction('open', fastResult.label, fastResult.url, true, 0);
-          return;
-        }
-
-        if (fastResult.type === 'open_url' && fastResult.url) {
-          const opened = await openViaOpener(fastResult.url);
-          if (!opened) {
-            setResult({
-              kind: 'error',
-              badge: '0 TOKENS • LOCAL',
-              headline: 'Browser not found',
-              bullets: ['Could not open the link. Check that a default browser is set.'],
-              fixSnippet: '',
-            });
-            return;
-          }
-          setResult({
-            kind: 'local',
-            badge: '0 TOKENS • LOCAL',
-            headline: `Opened ${fastResult.label}`,
-            bullets: [fastResult.label],
-            fixSnippet: '',
-          });
-          flashSuccess('default', { message: `Opened ${fastResult.label}.` }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
-          void recordLocalAction('open', fastResult.label, fastResult.url, true, 0);
-          return;
-        }
-
-        if (fastResult.type === 'open_app' && fastResult.app) {
-          const openRes = await openUrlOrApp(fastResult.alias || fastResult.app);
-          if (!openRes.ok) {
-            setResult({
-              kind: 'error',
-              badge: '0 TOKENS • LOCAL',
-              headline: `App not found: ${fastResult.label}`,
-              bullets: [openRes.error || `App not found: ${fastResult.label}`],
-              fixSnippet: '',
-            });
-            return;
-          }
-          setResult({
-            kind: 'local',
-            badge: '0 TOKENS • LOCAL',
-            headline: `Opened ${fastResult.label}`,
-            bullets: [`Launched ${fastResult.label}.`],
-            fixSnippet: '',
-          });
-          void recordLocalAction('open', fastResult.label, fastResult.app, true, 0);
-          return;
-        }
-
-        if (fastResult.type === 'open_file' && fastResult.path) {
-          const res = await openPathViaOpener(fastResult.path);
-          if (!res.ok) {
-            setResult({
-              kind: 'error',
-              badge: '0 TOKENS • LOCAL',
-              headline: `Could not open ${fastResult.path}`,
-              bullets: [res.error || 'File open failed.'],
-              fixSnippet: '',
-            });
-            return;
-          }
-          setResult({
-            kind: 'local',
-            badge: '0 TOKENS • LOCAL',
-            headline: `Opened ${fastResult.label}`,
-            bullets: ['File opened.'],
-            fixSnippet: '',
-          });
-          flashSuccess('default', { message: `Opened ${fastResult.label}.` }, { badge: '0 TOKENS • LOCAL', ms: 4200 });
-          void recordLocalAction('open', fastResult.label, fastResult.path, true, 0);
-          return;
-        }
-
-        if (fastResult.type === 'find_file' && fastResult.query) {
-          const searchRes = await searchUserFiles(fastResult.query);
-          const matches = searchRes.files as FileSearchResult[];
-          const scopeNote = searchRes.simulated
-            ? 'Preview mock scanning ~/Downloads, ~/Desktop, ~/Documents, and drives.'
-            : 'Scanned Downloads, Desktop, Documents, and available drives.';
-          setResult({
-            kind: 'files',
-            badge: '0 TOKENS • LOCAL',
-            headline:
-              matches.length > 0
-                ? `${matches.length} file${matches.length === 1 ? '' : 's'} for "${fastResult.query}"`
-                : `No matches for "${fastResult.query}"`,
-            bullets: [scopeNote],
-            fixSnippet: '',
-            files: matches,
-          });
-          flashSuccess(
-            'default',
-            {
-              message:
-                matches.length > 0
-                  ? `Found ${matches.length} local file${matches.length === 1 ? '' : 's'}.`
-                  : `No local files matched.`,
-            },
-            { badge: '0 TOKENS • LOCAL', ms: 4200 }
-          );
-          void recordLocalAction('find', fastResult.query, matches.length > 0 ? `Found ${matches.length} files` : 'No matches', matches.length > 0, 0);
-          return;
-        }
-
-        // Delegate to existing handler for coffee, compress, eyedropper, grep, macros
-        if (fastResult.route) {
-          if (fastResult.type === 'coffee') {
-            await handleToggleCoffeeMode(fastResult.route.enabled === null ? undefined : fastResult.route.enabled);
-            return;
-          }
-          if (fastResult.type === 'compress') {
-            await handleCompressImage(fastResult.route.target);
-            return;
-          }
-          if (fastResult.type === 'eyedropper') {
-            await handlePickScreenColor();
-            return;
-          }
-          if (fastResult.type === 'grep') {
-            await handleGrepFiles(fastResult.route.keyword);
-            return;
-          }
-          if (fastResult.type === 'macro') {
-            const outcome = await runSafeMacro(fastResult.route.macroId);
-            setResult({
-              kind: outcome.ok ? 'local' : 'error',
-              headline: MACRO_META[fastResult.route.macroId]?.label || fastResult.route.macroId,
-              bullets: [outcome.summary, ...(outcome.detail ? [outcome.detail] : [])],
-              fixSnippet: '',
-            });
-            flashSuccess('default', { message: outcome.summary }, { badge: '0 TOKENS • LOCAL', ms: 3800 });
-            return;
-          }
-          if (fastResult.type === 'local_web') {
-            await openViaOpener(fastResult.route.url);
-            setResult({
-              kind: 'local',
-              badge: '0 TOKENS • LOCAL',
-              headline: fastResult.route.headline,
-              bullets: [fastResult.route.detail],
-              fixSnippet: '',
-            });
-            flashSuccess('default', { message: fastResult.route.detail }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
-            void recordLocalAction('open', fastResult.route.headline, fastResult.route.url, true, 0);
-            return;
-          }
-        }
-
-        // Route notepad/summarize to AI for natural language handling
-        if (fastResult.type === 'notepad_to_ai' || fastResult.type === 'summarize_to_ai') {
-          await handlePlannedCommand(q);
-          return;
-        }
-      }
-
-      // Phase 3: local intent classifier — check for high-confidence local paths
-      // before escalating to AI. Uses memory-based typo corrections.
-      const intent = classifyIntent(q);
-      if (isHighConfidenceLocal(intent)) {
-        const localRoute = resolveLocalRoute(intent);
-        if (localRoute) {
-          // Record any corrections applied for learning
-          for (const corr of intent.corrections || []) {
-            recordCorrection(corr.from, corr.to);
-          }
-
-          // Execute the local route based on type
-          if (localRoute.type === 'open_web') {
-            const opened = await openViaOpener(localRoute.url);
-            if (!opened) {
-              setResult({
-                kind: 'error',
-                badge: '0 TOKENS • LOCAL',
-                headline: 'Browser not found',
-                bullets: ['Could not open the link.'],
-                fixSnippet: '',
-              });
-              return;
-            }
-            setResult({
-              kind: 'local',
-              badge: '0 TOKENS • LOCAL',
-              headline: `Opened ${localRoute.label}`,
-              bullets: [localRoute.label],
-              fixSnippet: '',
-            });
-            flashSuccess('default', { message: `Opened ${localRoute.label} in your browser.` }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
-            void recordLocalAction('open', localRoute.label, localRoute.url, true, 0);
-            void reinforceAlias(localRoute.label, localRoute.url, true);
-            return;
-          }
-
-          if (localRoute.type === 'open_app') {
-            const openRes = await openUrlOrApp(localRoute.app);
-            if (!openRes.ok) {
-              setResult({
-                kind: 'error',
-                badge: '0 TOKENS • LOCAL',
-                headline: `App not found: ${localRoute.label}`,
-                bullets: [openRes.error || `App not found: ${localRoute.label}`],
-                fixSnippet: '',
-              });
-              return;
-            }
-            setResult({
-              kind: 'local',
-              badge: '0 TOKENS • LOCAL',
-              headline: `Opened ${localRoute.label}`,
-              bullets: [`Launched ${localRoute.label}.`],
-              fixSnippet: '',
-            });
-            void recordLocalAction('open', localRoute.label, localRoute.app, true, 0);
-            void reinforceAlias(localRoute.label, localRoute.app, true);
-            return;
-          }
-
-          if (localRoute.type === 'open_file') {
-            const res = await openPathViaOpener(localRoute.path);
-            if (!res.ok) {
-              setResult({
-                kind: 'error',
-                badge: '0 TOKENS • LOCAL',
-                headline: `Could not open ${localRoute.path}`,
-                bullets: [res.error || 'File open failed.'],
-                fixSnippet: '',
-              });
-              return;
-            }
-            setResult({
-              kind: 'local',
-              badge: '0 TOKENS • LOCAL',
-              headline: `Opened ${localRoute.label}`,
-              bullets: ['File opened.'],
-              fixSnippet: '',
-            });
-            flashSuccess('default', { message: `Opened ${localRoute.label}.` }, { badge: '0 TOKENS • LOCAL', ms: 4200 });
-            void recordLocalAction('open', localRoute.label, localRoute.path, true, 0);
-            return;
-          }
-
-          if (localRoute.type === 'find_file') {
-            const searchRes = await searchUserFiles(localRoute.query);
-            const matches = searchRes.files as FileSearchResult[];
-            setResult({
-              kind: 'files',
-              badge: '0 TOKENS • LOCAL',
-              headline:
-                matches.length > 0
-                  ? `${matches.length} file${matches.length === 1 ? '' : 's'} for "${localRoute.query}"`
-                  : `No matches for "${localRoute.query}"`,
-              bullets: ['Scanned Downloads, Desktop, Documents, and available drives.'],
-              fixSnippet: '',
-              files: matches,
-            });
-            flashSuccess(
-              'default',
-              {
-                message:
-                  matches.length > 0
-                    ? `Found ${matches.length} local file${matches.length === 1 ? '' : 's'}.`
-                    : `No local files matched.`,
-              },
-              { badge: '0 TOKENS • LOCAL', ms: 4200 }
-            );
-            void recordLocalAction('find', localRoute.query, matches.length > 0 ? `Found ${matches.length} files` : 'No matches', matches.length > 0, 0);
-            return;
-          }
-
-          if (localRoute.type === 'local_web') {
-            const localRouteResult = matchLocalCommand(localRoute.query);
-            if (localRouteResult && localRouteResult.url) {
-              await openViaOpener(localRouteResult.url);
-              setResult({
-                kind: 'local',
-                badge: '0 TOKENS • LOCAL',
-                headline: localRouteResult.headline,
-                bullets: [localRouteResult.detail],
-                fixSnippet: '',
-              });
-              flashSuccess('default', { message: localRouteResult.detail }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
-              void recordLocalAction('open', localRouteResult.headline, localRouteResult.url, true, 0);
-            }
-            return;
-          }
-
-          if (localRoute.type === 'mail') {
-            const mailResult = matchLocalCommand(`mail ${localRoute.query}`);
-            if (mailResult && mailResult.url) {
-              await openViaOpener(mailResult.url);
-              setResult({
-                kind: 'local',
-                badge: '0 TOKENS • LOCAL',
-                headline: mailResult.headline,
-                bullets: [mailResult.detail],
-                fixSnippet: '',
-              });
-              flashSuccess('default', { message: mailResult.detail }, { badge: '0 TOKENS • LOCAL', ms: 4600 });
-            }
-            return;
-          }
-
-          if (localRoute.type === 'coffee') {
-            await handleToggleCoffeeMode(localRoute.enabled);
-            return;
-          }
-
-          if (localRoute.type === 'compress') {
-            await handleCompressImage(localRoute.target);
-            return;
-          }
-
-          if (localRoute.type === 'eyedropper') {
-            await handlePickScreenColor();
-            return;
-          }
-
-          if (localRoute.type === 'grep') {
-            await handleGrepFiles(localRoute.keyword);
-            return;
-          }
-
-          if (localRoute.type === 'macro') {
-            const outcome = await runSafeMacro(localRoute.macroId);
-            setResult({
-              kind: outcome.ok ? 'local' : 'error',
-              headline: MACRO_META[localRoute.macroId]?.label || localRoute.macroId,
-              bullets: [outcome.summary, ...(outcome.detail ? [outcome.detail] : [])],
-              fixSnippet: '',
-            });
-            flashSuccess('default', { message: outcome.summary }, { badge: '0 TOKENS • LOCAL', ms: 3800 });
-            void recordLocalAction('macro', localRoute.macroId, outcome.summary, outcome.ok, 0);
-            return;
-          }
-        }
-      }
-
-      // All other natural language goes to AI (with context package injection)
-      await handlePlannedCommand(q);
+      await handleAgentCommand(q);
     },
-    [command, targetRole, proState.active, handlePanicClean, handleToggleLockedIn, handleFixCode, handleReadScreen, handleLocalSummarize, handleWriteInNotepad, handleToggleCoffeeMode, handleCompressImage, handlePickScreenColor, handleGrepFiles, handleActivateLicense, handleDeactivateLicense, handlePlannedCommand, callPetAi, flashSuccess, classifyIntent, isHighConfidenceLocal, resolveLocalRoute, recordCorrection, reinforceAlias, openViaOpener, openUrlOrApp, openPathViaOpener, searchUserFiles, matchLocalCommand, runSafeMacro, MACRO_META]
+    [command, handleAgentCommand]
   );
 
   const handleApplyClipboardTool = useCallback(async () => {
@@ -3802,6 +3607,9 @@ export default function App() {
               <span className="dp-badge">{petConfig.petType}</span>
               <span className="dp-badge">{petConfig.vibe}</span>
               <span className="dp-badge dp-badge--live">● LIVE</span>
+              <span className="dp-badge">
+                {isOffline ? 'OFFLINE' : 'ONLINE AI'}
+              </span>
             </div>
             <div className="dp-menubar-right">
               <span className="dp-clock">
@@ -3877,11 +3685,28 @@ export default function App() {
           onRemoveStash={(id: string) => setStash(removeFromStash(stash, id) as StashItem[])}
           onOpenSafeUrl={(url: string) => void openViaOpener(url)}
           onSummarizeStash={() => void handleSummarizeStash()}
+          onOpenMemoryStash={handleOpenMemoryStash}
           onTestDevSample={handleTestDevSample}
           onRunDevMacro={handleRunDevMacro}
           pendingConfirm={pendingConfirm}
-          onConfirmTool={(id: string) => void executeMacro(id)}
-          onCancelConfirm={() => setPendingConfirm(null)}
+          onConfirmTool={(id: string) => {
+            if (pendingConfirm?.resolve) {
+              const resolve = pendingConfirm.resolve;
+              setPendingConfirm(null);
+              resolve(true);
+            } else {
+              void executeMacro(id);
+            }
+          }}
+          onCancelConfirm={() => {
+            if (pendingConfirm?.resolve) {
+              const resolve = pendingConfirm.resolve;
+              setPendingConfirm(null);
+              resolve(false);
+            } else {
+              setPendingConfirm(null);
+            }
+          }}
           clipboardTool={clipboardTool}
           onCheckClipboard={() => void checkClipboardForTool(true)}
           onApplyClipboardTool={() => void handleApplyClipboardTool()}

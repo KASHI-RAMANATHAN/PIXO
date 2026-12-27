@@ -11,6 +11,8 @@ import { buildLocalContextString } from './contextPackage';
 import { getStore } from '../state/memoryStore';
 import { loadTokenUsageState, canSpendTokens, recordTokens, consumeFreeAsk, loadUsageState } from '../state/usageStore';
 import { estimateTokens } from '../state/usageStore';
+import { getCachedRouteAnswer, setCachedRouteAnswer } from './responseCache';
+import { recordRouting } from '../state/routingStats';
 
 // ---------------------------------------------------------------------------
 // Cooldown tracking (in-memory, Session-only)
@@ -109,7 +111,7 @@ export function computeSalience(query, context = {}) {
 // Salience threshold: when to call the cloud
 // ---------------------------------------------------------------------------
 
-const SALIENCE_THRESHOLD = 35; // Below this, skip the cloud call
+const SALIENCE_THRESHOLD = 40; // Below this, skip the cloud call
 
 /** Returns true if the query is salient enough to justify a cloud call. */
 export function shouldCallCloud(query, context = {}) {
@@ -184,10 +186,18 @@ export function buildSkipMessage(reason, state) {
       };
     case 'low_salience':
       return {
-        headline: 'This looks local',
-        detail: 'I can probably handle that without the cloud. Trying a local fast-path first.',
+        headline: 'Kept this local',
+        detail:
+          'Kept this local. No cached answer or local memory matched yet. PIXO now uses online AI for new requests.',
         kind: 'info',
-        badge: 'LOCAL FAST-PATH • 0 TOKENS',
+        badge: 'LOCAL • 0 TOKENS',
+      };
+    case 'cache_hit':
+      return {
+        headline: 'Cached answer',
+        detail: 'Reused a recent local answer. Zero tokens.',
+        kind: 'info',
+        badge: 'CACHED • 0 TOKENS',
       };
     case 'offline':
       return {
@@ -199,9 +209,16 @@ export function buildSkipMessage(reason, state) {
     case 'worker_unreachable':
       return {
         headline: 'Cloud route unavailable',
-        detail: 'The AI routing service is unreachable right now. Falling back to local behavior.',
-        kind: 'error',
+        detail: 'The AI routing service is unreachable right now. Local tools still work.',
+        kind: 'info',
         badge: 'ROUTE UNAVAILABLE • LOCAL',
+      };
+    case 'rate_limited':
+      return {
+        headline: 'Free cloud is busy',
+        detail: 'The free cloud tier is rate-limited right now. Cached answers and local memory still work. Try again in a minute.',
+        kind: 'info',
+        badge: 'FREE TIER BUSY • LOCAL',
       };
     default:
       return {
@@ -358,6 +375,50 @@ export async function extractMemoryFromResponse(query, response) {
  * Returns { called: true, result } or { called: false, reason, message, result }.
  * result is always present (either the AI result or a local fallback).
  */
+// ---------------------------------------------------------------------------
+// Local fallback helpers (memory + optional local model) - zero cloud tokens
+// ---------------------------------------------------------------------------
+
+async function tryLocalMemoryAnswer(query) {
+  try {
+    const store = getStore();
+    const res = await store.search(query, 4);
+    const hits = Array.isArray(res?.hits) ? res.hits : [];
+    const texts = hits
+      .map((h) => String(h?.text || h?.value || '').trim())
+      .filter((t) => t.length >= 8)
+      .slice(0, 2);
+    if (texts.length === 0) return null;
+    return { reply: `From local memory: ${texts.join(' ')}`, hits: texts.length };
+  } catch {
+    return null;
+  }
+}
+
+async function tryLocalFallback({ query, context = {}, petName = 'Bit', vibe = 'bestie' }) {
+  // 1. Local memory (instant, zero tokens)
+  const memoryAnswer = await tryLocalMemoryAnswer(query);
+  if (memoryAnswer) {
+    recordRouting('local');
+    return {
+      result: {
+        type: 'answer',
+        reply: memoryAnswer.reply,
+        source: 'local_memory',
+        memoryHits: memoryAnswer.hits,
+      },
+      source: 'local_memory',
+      usedLocalMemory: true,
+    };
+  }
+
+  return null;
+}
+
+/** Salience-gated cloud caller (main entry point).
+ * Order: local cache -> cooldown/salience/budget -> cloud -> local fallback on failure.
+ * Always returns { called, reason, result, message, ... }.
+ */
 export async function salienceGateCall({
   query,
   command = '',
@@ -365,46 +426,54 @@ export async function salienceGateCall({
   petName = 'Bit',
   vibe = 'bestie',
   mode = 'auto',
-  signal = null,
+  signal = /** @type {AbortSignal | null} */ (null),
   estimatedTokens = 200,
   skipSalienceCheck = false,
 }) {
-  // 1. Cooldown check
-  if (isInCooldown() && !skipSalienceCheck) {
-    recordCall(); // reset cooldown on any call attempt
-    const msg = buildSkipMessage('cooldown');
+  // 0. Local response cache (zero tokens on repeat)
+  const cached = getCachedRouteAnswer(query);
+  if (cached) {
+    recordRouting('cache');
     return {
       called: false,
-      reason: 'cooldown',
-      message: msg,
-      result: null,
+      reason: 'cache_hit',
+      message: buildSkipMessage('cache_hit'),
+      usedCache: true,
+      source: 'cache',
+      result: cached,
     };
+  }
+
+  // 1. Cooldown check
+  if (isInCooldown() && !skipSalienceCheck) {
+    const msg = buildSkipMessage('cooldown');
+    const fallback = await tryLocalFallback({ query, context, petName, vibe });
+    if (fallback) return { called: false, reason: 'cooldown', message: msg, ...fallback };
+    return { called: false, reason: 'cooldown', message: msg, result: null };
   }
 
   // 2. Salience check (unless skipped)
   if (!skipSalienceCheck) {
     const salience = computeSalience(query, context);
     if (salience.score < SALIENCE_THRESHOLD) {
-      return {
-        called: false,
-        reason: 'low_salience',
-        message: buildSkipMessage('low_salience'),
-        salience,
-        result: null,
-      };
+      const msg = buildSkipMessage('low_salience');
+      const fallback = await tryLocalFallback({ query, context, petName, vibe });
+      if (fallback) {
+        return { called: false, reason: 'low_salience', message: msg, salience, ...fallback };
+      }
+      return { called: false, reason: 'low_salience', message: msg, salience, result: null };
     }
   }
 
   // 3. Budget check
   const budget = checkBudget(estimatedTokens);
   if (!budget.allowed) {
-    return {
-      called: false,
-      reason: budget.reason,
-      message: buildSkipMessage(budget.reason, budget.state),
-      budget,
-      result: null,
-    };
+    const msg = buildSkipMessage(budget.reason, budget.state);
+    const fallback = await tryLocalFallback({ query, context, petName, vibe });
+    if (fallback) {
+      return { called: false, reason: budget.reason, message: msg, budget, ...fallback };
+    }
+    return { called: false, reason: budget.reason, message: msg, budget, result: null };
   }
 
   // 4. Build enriched context for Action AST
@@ -438,60 +507,48 @@ export async function salienceGateCall({
       signal,
     });
   } catch (err) {
-    if (err?.isOffline || err?.name === 'AbortError') {
-      return {
-        called: true,
-        reason: 'offline',
-        message: buildSkipMessage('offline'),
-        error: err,
-        result: null,
-      };
+    const reason =
+      err?.isOffline || err?.name === 'AbortError'
+        ? 'offline'
+        : err?.status === 429
+          ? 'rate_limited'
+          : 'worker_unreachable';
+    const msg = buildSkipMessage(reason);
+    const fallback = await tryLocalFallback({ query, context, petName, vibe });
+    if (fallback) {
+      return { called: false, reason, message: msg, error: err, ...fallback };
     }
-    // Worker unreachable — graceful degradation
-    return {
-      called: true,
-      reason: 'worker_unreachable',
-      message: buildSkipMessage('worker_unreachable'),
-      error: err,
-      result: null,
-    };
+    return { called: true, reason, message: msg, error: err, result: null };
   }
 
-  // 8. Post-call: extract memory from response
+  // 8. Post-call: extract memory from response (rules only, no local LLM)
   try {
     await extractMemoryFromResponse(query, aiResult);
   } catch {
-    // Best-effort — don't break the flow
+    // Best-effort - do not break the flow
   }
 
-  // 9. Record tokens used
+  // 9. Cache plain answers for zero-token repeats
+  if (aiResult && aiResult.type === 'answer' && typeof aiResult.reply === 'string' && aiResult.reply.trim()) {
+    setCachedRouteAnswer(query, aiResult);
+  }
+
+  // 10. Record tokens used
   if (!budget.state.isPro && aiResult) {
-    const est = estimateTokens(
-      `${query}${enrichedContext}${JSON.stringify(aiResult || {})}`
-    );
+    const est = estimateTokens(`${query}${enrichedContext}${JSON.stringify(aiResult || {})}`);
     recordTokens(est);
   }
+
+  // 11. Routing stats: free cascade vs Pro/BYOK escalation
+  const isPaidRoute = Boolean(budget.state.isPro);
+  recordRouting(isPaidRoute ? 'escalated' : 'freeCascade');
 
   return {
     called: true,
     reason: 'success',
     salience: computeSalience(query, context),
     budget,
+    source: isPaidRoute ? 'escalated' : 'free_cascade',
     result: aiResult,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Exports
-// ---------------------------------------------------------------------------
-
-export {
-  computeSalience,
-  shouldCallCloud,
-  isInCooldown,
-  checkBudget,
-  buildSkipMessage,
-  buildActionAstContext,
-  extractMemoryFromResponse,
-  salienceGateCall,
-};

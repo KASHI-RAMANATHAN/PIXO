@@ -71,7 +71,6 @@ fn compact_snippet(line: &str) -> String {
 
 /// Sub-50ms parallel full-text file search across ~/Documents, ~/Desktop, ~/Downloads
 /// using `walkdir` + `rayon` (max depth 3, skipping `node_modules` and files > 2 MB).
-#[tauri::command]
 pub async fn search_file_contents(keyword: String) -> Result<Vec<ContentSearchHit>, String> {
     let query = keyword.trim().to_string();
     if query.is_empty() {

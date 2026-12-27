@@ -4,7 +4,7 @@
 
 import { useChatStore } from '../chat/useChatStore';
 import { getStore, injectMemoryPrompt } from '../state/memoryStore';
-import { getActiveApp, getMediaStatus } from '../desktop/tauriBridge';
+import { pollActiveApp as getActiveApp, getMediaStatus } from '../desktop/tauriBridge';
 
 // Pet state is read from a global store if available; falls back gracefully.
 function readPetState() {
@@ -164,5 +164,3 @@ export async function buildLocalContextString(query = '', command = '', prebuilt
 
   return parts.join('\n\n');
 }
-
-export { assembleContextPackage, buildLocalContextString };

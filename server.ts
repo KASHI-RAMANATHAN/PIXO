@@ -8,6 +8,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { extractArticleFromInput, isPublicHttpUrl } from './src/utils/pageSummarizer.js';
+import {
+  runAgentPlanTask,
+  runAgentSelectTask,
+  runAgentGenerateTask,
+} from './src/shared/agentTasks.js';
+import { searchWeb } from './src/shared/webSearch.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -660,6 +666,72 @@ async function startServer() {
     },
     required: ['path', 'code', 'summary'],
   } as const;
+
+  // Online-LLM-first agent endpoints: gateway-prepared plan, selection and synthesis.
+  const agentHits = new Map<string, number[]>();
+  const AGENT_RATE_WINDOW_MS = 5 * 60 * 1000;
+  const AGENT_RATE_MAX = 80;
+  const isAgentRateLimited = (ip: string): boolean => {
+    const now = Date.now();
+    const hits = (agentHits.get(ip) || []).filter((ts) => now - ts < AGENT_RATE_WINDOW_MS);
+    if (hits.length >= AGENT_RATE_MAX) {
+      agentHits.set(ip, hits);
+      return true;
+    }
+    hits.push(now);
+    agentHits.set(ip, hits);
+    return false;
+  };
+  const readByokHeaders = (req: Request) => {
+    const rawKey = req.headers['x-byok-key'];
+    const apiKey = typeof rawKey === 'string' ? rawKey.trim().slice(0, 256) : '';
+    const rawProvider = req.headers['x-byok-provider'];
+    const provider = typeof rawProvider === 'string' ? rawProvider.trim().toLowerCase() : '';
+    if (apiKey.length < 16) return null;
+    if (provider !== 'gemini' && provider !== 'groq' && provider !== 'openrouter') return null;
+    return { provider, apiKey };
+  };
+
+  app.post('/api/agent/plan', async (req: Request, res: Response) => {
+    const byok = readByokHeaders(req);
+    if (!byok && isAgentRateLimited(req.ip || 'unknown')) {
+      res.status(429).json({ error: 'Too many agent requests right now. Try again shortly.', code: 'rate_limited' });
+      return;
+    }
+    const result = await runAgentPlanTask({ body: req.body, env: process.env, byok });
+    res.status(result.status).json(result.data);
+  });
+
+  app.post('/api/agent/select', async (req: Request, res: Response) => {
+    const byok = readByokHeaders(req);
+    if (!byok && isAgentRateLimited(req.ip || 'unknown')) {
+      res.status(429).json({ error: 'Too many agent requests right now. Try again shortly.', code: 'rate_limited' });
+      return;
+    }
+    const result = await runAgentSelectTask({ body: req.body, env: process.env, byok });
+    res.status(result.status).json(result.data);
+  });
+
+  app.post('/api/agent/generate', async (req: Request, res: Response) => {
+    const byok = readByokHeaders(req);
+    if (!byok && isAgentRateLimited(req.ip || 'unknown')) {
+      res.status(429).json({ error: 'Too many agent requests right now. Try again shortly.', code: 'rate_limited' });
+      return;
+    }
+    const result = await runAgentGenerateTask({ body: req.body, env: process.env, byok });
+    res.status(result.status).json(result.data);
+  });
+
+  app.post('/api/pet/web-search', async (req: Request, res: Response) => {
+    const query = sanitizeStr(req.body?.query, 300);
+    if (!query) {
+      res.status(400).json({ ok: false, error: 'Missing search query.', items: [] });
+      return;
+    }
+    const limit = Math.max(1, Math.min(8, Number(req.body?.limit) || 5));
+    const search = await searchWeb(query, { limit });
+    res.status(search.ok ? 200 : 502).json(search);
+  });
 
   app.post('/api/pet/build-plan', async (req: Request, res: Response) => {
     const idea = sanitizeStr(req.body?.idea, 600);

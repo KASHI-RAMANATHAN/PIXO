@@ -160,7 +160,6 @@ fn sample_vitals(sys: &mut System, prev_charging: Option<bool>) -> SystemVitals 
 }
 
 /// Immediate single-shot system vitals read for commands.
-#[tauri::command]
 pub async fn get_system_vitals() -> SystemVitals {
     tauri::async_runtime::spawn_blocking(|| {
         let mut sys = System::new();

@@ -4,7 +4,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import {
-  Search, Trash2, Download, Eye, Slash, Inspector,
+  Search, Trash2, Download, Eye, Slash, Database,
   FileText, Clock, Wrench, Tag, ChevronDown, ChevronUp, X, AlertTriangle
 } from 'lucide-react';
 import { useMemoryStore } from '../state/memoryStore';
@@ -202,7 +202,7 @@ export function MemoryStash({ onClose }) {
       <div className="flex items-start justify-between gap-2">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 text-xs text-gray-500 mb-1">
-            <Inspector className="w-3.5 h-3.5" />
+            <Database className="w-3.5 h-3.5" />
             <span className="font-medium text-gray-700">{hit.kind}</span>
             {hit.slot && <><span className="text-gray-400">/</span><span className="text-gray-500">{hit.slot}</span></>}
           </div>
@@ -235,7 +235,7 @@ export function MemoryStash({ onClose }) {
         <div className="flex items-center justify-between p-4 border-b border-gray-200">
           <div>
             <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
-              <Inspector className="w-5 h-5 text-gray-500" />
+              <Database className="w-5 h-5 text-gray-500" />
               Memory STASH
             </h2>
             <p className="text-xs text-gray-500 mt-0.5">
@@ -424,7 +424,7 @@ export function MemoryStash({ onClose }) {
               {searchResults.length > 0 && (
                 <div className="mb-3 p-2 bg-gray-100 rounded-lg">
                   <span className="text-xs text-gray-500">
-                    {searchResults.length} hit{h.searchResults.length !== 1 ? 's' : ''} for "{searchQuery}"
+                    {searchResults.length} hit{searchResults.length !== 1 ? 's' : ''} for "{searchQuery}"
                   </span>
                 </div>
               )}

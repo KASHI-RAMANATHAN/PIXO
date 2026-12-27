@@ -11,8 +11,6 @@ const ROOT_TIMEOUT_MS: u64 = 2500;
 const CACHE_TTL_SECS: u64 = 300;
 const CACHE_MAX_QUERIES: usize = 128;
 
-mod memory;
-
 static SEARCH_CANCELLED: AtomicBool = AtomicBool::new(false);
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
@@ -327,10 +325,10 @@ pub fn search_user_files(query: &str) -> Vec<SearchUserFile> {
         })
         .filter(|r| r.5 > 0)
         .map(|(name, path, folder, ext, size, _score)| SearchUserFile {
-            name,
-            path,
-            folder,
-            ext,
+            name: name.to_string(),
+            path: path.to_string(),
+            folder: folder.to_string(),
+            ext: ext.to_string(),
             size_bytes: size,
             modified_ms: now - (size % 100_000),
         })
@@ -355,7 +353,7 @@ pub fn find_local_files(query: &str) -> Vec<FindLocalFile> {
         return Vec::new();
     }
     // Reuse the user file search as the find results
-    search_user_files(q)
+    search_user_files(&q)
         .into_iter()
         .map(|f| FindLocalFile {
             path: f.path,

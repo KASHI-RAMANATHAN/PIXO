@@ -3,14 +3,17 @@
 // so the frontend bridge (tauriBridge.js) can call them.
 
 use crate::pet_tools::{
-    panic_clean, undo_panic_clean, launch_workspace, run_macro, get_media_status,
+    panic_clean as pet_panic_clean, undo_panic_clean as pet_undo_panic_clean,
+    launch_workspace as pet_launch_workspace, run_macro as pet_run_macro,
+    get_media_status as pet_get_media_status,
     read_clipboard_os, open_url_os, MediaStatus, PanicCleanResult, ToolResult,
 };
-use crate::finder::{search_user_files, find_local_files, cancel_search, begin_search};
-use crate::vitals_engine::get_system_vitals;
-use crate::eyedropper::pick_screen_color;
+use crate::finder::{
+    search_user_files as finder_search_user_files,
+    find_local_files as finder_find_local_files, cancel_search, begin_search,
+};
+use crate::vitals_engine::get_system_vitals as read_system_vitals;
 use crate::active_window::poll_active_app;
-use crate::content_search::search_file_contents;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -46,12 +49,12 @@ pub async fn get_active_app() -> crate::active_window::ActiveAppInfo {
 
 #[tauri::command]
 pub async fn get_media_status() -> MediaStatus {
-    get_media_status()
+    pet_get_media_status()
 }
 
 #[tauri::command]
 pub async fn get_system_vitals() -> crate::vitals_engine::SystemVitals {
-    get_system_vitals().await
+    read_system_vitals().await
 }
 
 #[tauri::command]
@@ -61,17 +64,17 @@ pub async fn pick_screen_color(window: tauri::WebviewWindow) -> Result<crate::ey
 
 #[tauri::command]
 pub async fn search_file_contents(keyword: String) -> Result<Vec<crate::content_search::ContentSearchHit>, String> {
-    search_file_contents(keyword).await
+    crate::content_search::search_file_contents(keyword).await
 }
 
 #[tauri::command]
 pub async fn panic_clean() -> PanicCleanResult {
-    panic_clean()
+    pet_panic_clean()
 }
 
 #[tauri::command]
 pub async fn panic_clean_preview() -> PanicCleanPreview {
-    let result = panic_clean();
+    let result = pet_panic_clean();
     PanicCleanPreview {
         ok: result.ok,
         count: result.moved_count,
@@ -108,17 +111,17 @@ pub struct PanicCleanJournal {
 
 #[tauri::command]
 pub async fn undo_panic_clean(moves: Vec<crate::pet_tools::FileMove>) -> ToolResult {
-    undo_panic_clean(moves)
+    pet_undo_panic_clean(moves)
 }
 
 #[tauri::command]
 pub async fn launch_workspace(mode: String) -> ToolResult {
-    launch_workspace(&mode)
+    pet_launch_workspace(&mode)
 }
 
 #[tauri::command]
 pub async fn run_safe_macro(macro_id: String) -> ToolResult {
-    run_macro(&macro_id)
+    pet_run_macro(&macro_id)
 }
 
 #[tauri::command]
@@ -253,7 +256,17 @@ pub struct LocalDocResult {
 
 #[tauri::command]
 pub async fn search_user_files(query: String) -> Result<Vec<SearchUserFileResult>, String> {
-    let rows = search_user_files(&query);
+    let rows = finder_search_user_files(&query)
+        .into_iter()
+        .map(|f| SearchUserFileResult {
+            name: f.name,
+            path: f.path,
+            folder: f.folder,
+            ext: f.ext,
+            size_bytes: f.size_bytes,
+            modified_ms: f.modified_ms,
+        })
+        .collect();
     Ok(rows)
 }
 
@@ -270,7 +283,17 @@ pub struct SearchUserFileResult {
 
 #[tauri::command]
 pub async fn find_local_files(query: String) -> Result<Vec<FindLocalFileResult>, String> {
-    let rows = find_local_files(&query);
+    let rows = finder_find_local_files(&query)
+        .into_iter()
+        .map(|f| FindLocalFileResult {
+            path: f.path,
+            name: f.name,
+            folder: f.folder,
+            ext: f.ext,
+            size_bytes: f.size_bytes,
+            modified_ms: f.modified_ms,
+        })
+        .collect();
     Ok(rows)
 }
 
@@ -293,7 +316,7 @@ pub async fn cancel_file_search() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn open_local_path(path: String) -> Result<(), String> {
-    tauri_plugin_opener::open(&path).map_err(|e| format!("Could not open path: {e}"))
+    tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| format!("Could not open path: {e}"))
 }
 
 #[tauri::command]
@@ -331,7 +354,7 @@ pub async fn reveal_local_path(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn get_default_projects_dir() -> String {
-    let home = dirs::document_dir().or_else(dirs::home_dir()).unwrap_or_else(|| Path::new("/tmp").to_path_buf());
+    let home = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(|| Path::new("/tmp").to_path_buf());
     home.join("Desktop").join("DeskPet-Projects").to_string_lossy().to_string()
 }
 
@@ -361,7 +384,7 @@ pub async fn stream_write_file(file_path: String, content: String, append: bool)
     if append {
         let existing = fs::read_to_string(target).unwrap_or_default();
         let combined = format!("{existing}{content}");
-        fs::write(target, combined).map_err(|e| format!("Could not write file: {e}"))?;
+        fs::write(target, &combined).map_err(|e| format!("Could not write file: {e}"))?;
         Ok(combined.len() as u64)
     } else {
         fs::write(target, &content).map_err(|e| format!("Could not write file: {e}"))?;
@@ -372,7 +395,7 @@ pub async fn stream_write_file(file_path: String, content: String, append: bool)
 #[tauri::command]
 pub async fn open_text_in_editor(filename: String, content: String, overwrite: bool) -> Result<String, String> {
     let notes_dir = dirs::document_dir()
-        .or_else(dirs::home_dir())
+        .or_else(dirs::home_dir)
         .unwrap_or_else(|| Path::new("/tmp").to_path_buf())
         .join("DeskPet-Notes");
     let _ = fs::create_dir_all(&notes_dir);
@@ -456,7 +479,7 @@ pub struct ReadLocalFileResult {
 pub async fn generate_deliverable(kind: String, filename: String, content: String) -> Result<GenerateDeliverableResult, String> {
     let kind_lower = kind.to_lowercase();
     let output_dir = dirs::document_dir()
-        .or_else(dirs::home_dir())
+        .or_else(dirs::home_dir)
         .unwrap_or_else(|| Path::new("/tmp").to_path_buf())
         .join("PIXO_Outputs");
     let _ = fs::create_dir_all(&output_dir);
@@ -509,7 +532,7 @@ pub struct GenerateDeliverableResult {
 #[tauri::command]
 pub async fn scaffold_and_open_vscode(project_name: String, files: Vec<FilePair>) -> Result<String, String> {
     let projects_dir = dirs::document_dir()
-        .or_else(dirs::home_dir())
+        .or_else(dirs::home_dir)
         .unwrap_or_else(|| Path::new("/tmp").to_path_buf())
         .join("PIXO_Projects");
     let project_dir = projects_dir.join(&project_name);
@@ -584,7 +607,7 @@ pub async fn collapse_window(window: tauri::WebviewWindow) -> Result<(), String>
 pub async fn open_url_or_app(target: String) -> Result<String, String> {
     let trimmed = target.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("mailto:") {
-        tauri_plugin_opener::open(trimmed).map_err(|e| format!("Could not open URL: {e}"))?;
+        tauri_plugin_opener::open_url(trimmed, None::<&str>).map_err(|e| format!("Could not open URL: {e}"))?;
         return Ok(trimmed.to_string());
     }
     #[cfg(target_os = "macos")]
@@ -721,19 +744,7 @@ pub struct BuildMemoryPromptResult {
 pub async fn build_memory_prompt_cmd(query: String, limit: Option<usize>) -> Result<BuildMemoryPromptResult, String> {
     let limit = limit.unwrap_or(10);
     let prompt = crate::memory_commands::build_memory_prompt(&query, limit)
-        .map_err(|e| format!("build_memory_prompt failed: {e}"))?
-        .unwrap_or_default();
+        .map_err(|e| format!("build_memory_prompt failed: {e}"))?;
     Ok(BuildMemoryPromptResult { prompt })
 }
-
-// ---------------------------------------------------------------------------
-// Memory auto-extraction hook: called after successful local actions.
-// This is the integration point where the local router and command dispatcher
-// record episodes, outcomes, and auto-extracted facts BEFORE any cloud call.
-// ---------------------------------------------------------------------------
-
-/// Records a successful (or failed) local action in memory: an episode, a tool
-/// outcome, and an auto-extracted fact (if the rules fire). Called by the local
-/// router and command dispatch AFTER a tool succeeds/fails and BEFORE any LLM
-/// call, so the memory is available for the next turn's injection.
 

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { PetSprite } from './PetSprite';
 import { CodeBuilder } from './CodeBuilder';
 import { ChatTab } from './ChatTab';
+import { FreeModePanel } from './FreeModePanel';
 import { PET_TYPES, VIBE_OPTIONS } from '../state/petConfig';
 import { FREE_DAILY_TOKEN_LIMIT, formatTokens } from '../state/usageStore';
 import { PIXEL_PROPS, XP_INTERVAL_MS } from '../state/xpStore';
@@ -66,6 +67,7 @@ export function CommandPill({
   onRemoveStash,
   onOpenSafeUrl,
   onSummarizeStash,
+  onOpenMemoryStash,
   onTestDevSample,
   onRunDevMacro,
   pendingConfirm,
@@ -132,7 +134,11 @@ export function CommandPill({
   const [licenseMsg, setLicenseMsg] = useState({ kind: '', text: '' });
   const [byokInput, setByokInput] = useState('');
   const [byokProvider, setByokProvider] = useState(
-    byokState?.provider === 'openrouter' ? 'openrouter' : 'gemini'
+    byokState?.provider === 'openrouter'
+      ? 'openrouter'
+      : byokState?.provider === 'groq'
+        ? 'groq'
+        : 'gemini'
   );
   const [byokMsg, setByokMsg] = useState('');
   const [roleRowOpen, setRoleRowOpen] = useState(false);
@@ -329,9 +335,20 @@ export function CommandPill({
     const cleaned = byokInput.trim();
     if (!cleaned) return;
     const saved = onSaveByok(cleaned, byokProvider);
-    setByokProvider(saved.provider === 'openrouter' ? 'openrouter' : 'gemini');
+    setByokProvider(
+      saved.provider === 'openrouter'
+        ? 'openrouter'
+        : saved.provider === 'groq'
+          ? 'groq'
+          : 'gemini'
+    );
     setByokInput('');
-    const label = saved.provider === 'openrouter' ? 'OpenRouter' : 'Google AI Studio';
+    const label =
+      saved.provider === 'openrouter'
+        ? 'OpenRouter'
+        : saved.provider === 'groq'
+          ? 'Groq'
+          : 'Google AI Studio';
     setByokMsg(`Saved locally (${label} · ${saved.keyMasked}).`);
   };
 
@@ -1123,6 +1140,17 @@ export function CommandPill({
               </button>
             </form>
 
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, margin: '6px 0' }}>
+              <span className="dp-inline-note">Long-term memory (facts, episodes, outcomes) stays on this computer.</span>
+              <button
+                type="button"
+                className="dp-btn dp-btn--sm"
+                onClick={() => onOpenMemoryStash && onOpenMemoryStash()}
+              >
+                Open Memory STASH
+              </button>
+            </div>
+
             {stash.length === 0 ? (
               <div className="dp-empty">
                 Drag notes, links, or files straight onto {petConfig.petName}. Last 5 items stay tucked here.
@@ -1426,6 +1454,9 @@ export function CommandPill({
                 })}
               </div>
             </div>
+
+            {/* Phase A: optional local brain + privacy-first local stats */}
+            <FreeModePanel />
 
             {/* Collapsible Dev Pack tucked safely inside Settings */}
             <div className="dp-devpack">
@@ -1759,7 +1790,7 @@ export function CommandPill({
                 <span>Optional BYOK (Free Power-User)</span>
                 <span className="dp-devpack-state">
                   {byokState?.active
-                    ? `${byokState.provider === 'openrouter' ? 'OR' : 'GEMINI'} ON`
+                    ? `${byokState.provider === 'openrouter' ? 'OR' : byokState.provider === 'groq' ? 'GROQ' : 'GEMINI'} ON`
                     : byokExpanded
                       ? 'Hide'
                       : 'Show'}
@@ -1771,6 +1802,7 @@ export function CommandPill({
                   <div className="dp-provider-row">
                     {[
                       { id: 'gemini', label: 'Google AI Studio' },
+                      { id: 'groq', label: 'Groq' },
                       { id: 'openrouter', label: 'OpenRouter' },
                     ].map((prov) => (
                       <button
@@ -1791,8 +1823,10 @@ export function CommandPill({
                       onChange={(e) => setByokInput(e.target.value)}
                       placeholder={
                         byokProvider === 'openrouter'
-                          ? 'Paste OpenRouter key (sk-or-…)…'
-                          : 'Paste Google AI Studio key…'
+                          ? 'Paste OpenRouter key (sk-or-...)'
+                          : byokProvider === 'groq'
+                            ? 'Paste Groq key (gsk_...)'
+                            : 'Paste Google AI Studio key...'
                       }
                       autoComplete="off"
                       spellCheck={false}
@@ -1819,6 +1853,18 @@ export function CommandPill({
                       Get Free Gemini Key ↗
                     </a>
                     <a
+                      href="https://console.groq.com/keys"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="dp-key-link"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        onOpenSafeUrl?.('https://console.groq.com/keys');
+                      }}
+                    >
+                      Get Free Groq Key ↗
+                    </a>
+                    <a
                       href="https://openrouter.ai/keys"
                       target="_blank"
                       rel="noopener noreferrer"
@@ -1834,7 +1880,7 @@ export function CommandPill({
                   {byokState?.active && (
                     <div className="dp-settings-head">
                       <span className="dp-inline-note dp-inline-note--ok">
-                        Active: {byokState.provider === 'openrouter' ? 'OpenRouter' : 'Google AI Studio'} ({byokState.keyMasked})
+                        Active: {byokState.provider === 'openrouter' ? 'OpenRouter' : byokState.provider === 'groq' ? 'Groq' : 'Google AI Studio'} ({byokState.keyMasked})
                       </span>
                       <button
                         type="button"
@@ -1846,7 +1892,7 @@ export function CommandPill({
                     </div>
                   )}
                   <span className="dp-inline-note">
-                    Stored in localStorage only. Auto-falls back to openrouter/free on 429 limits.
+                    Stored in localStorage only. Sent as headers to the PIXO agent endpoint. Server provider order is Gemini then Groq then OpenRouter.
                   </span>
                   {byokMsg && <span className="dp-inline-note dp-inline-note--ok">{byokMsg}</span>}
                 </div>

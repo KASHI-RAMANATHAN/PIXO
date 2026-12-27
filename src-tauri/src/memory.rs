@@ -822,9 +822,14 @@ mod tests {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0u64);
         let ts_hex = format!("{:016x}", ts);
+        let pid = std::process::id();
+        // Machine id is per-process and not network reachable here; it is cheap and
+        // stable enough to avoid collisions across parallel test processes.
+        let mid = std::process::id();
         let path = std::env::temp_dir().join(format!(
-            "memory_test_{}_{}.db",
-            std::process::id(),
+            "memory_test_{}_{}_{}.db",
+            pid,
+            mid,
             ts_hex
         ));
         // Retry the open a few times; SQLite can temporarily refuse WAL mode when a

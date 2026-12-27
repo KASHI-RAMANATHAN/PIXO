@@ -508,30 +508,3 @@ export function connectAppSwitch(publishFn) {
     }
   };
 }
-
-// ---------------------------------------------------------------------------
-// Exports
-// ---------------------------------------------------------------------------
-
-export {
-  subscribe,
-  publish,
-  broadcast,
-  TOPICS,
-  addRule,
-  removeRule,
-  evaluateRules,
-  getStaticSuggestion,
-  getProactiveState,
-  setProactiveEnabled,
-  updateCodingSession,
-  tickProactive,
-  fireTimeOfDay,
-  connectWindowFocus,
-  connectMediaStatus,
-  connectVitals,
-  connectAppSwitch,
-  generateProactiveSuggestion,
-  refreshStash,
-  getStash,
-};

@@ -3,6 +3,7 @@
  *
  * Environment Secrets (set in Cloudflare Workers -> Settings -> Variables & Secrets):
  *   - GEMINI_API_KEY               (required for Google Gemini requests)
+ *   - GROQ_API_KEY                 (optional; first fallback for /api/agent/*)
  *   - OPENROUTER_API_KEY           (optional; used for openrouter/free 429 fallback)
  *   - DODO_PAYMENTS_API_KEY        (required for live /student/verify-otp & /dodo/checkout sessions)
  *   - DODO_PRO_PRODUCT_ID          (Dodo product ID for Pro Monthly Pass)
@@ -870,6 +871,431 @@ function aiRouteCacheSet(cache, key, data) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Online-LLM-first agent endpoints (/api/agent/plan, /select, /generate)
+// Provider chain: Gemini -> Groq -> OpenRouter, with optional BYOK override.
+// ---------------------------------------------------------------------------
+
+const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const AGENT_TOOL_ARGS = {
+  open_app: { app: true },
+  open_url: { url: true },
+  open_path: { path: true },
+  find_file: { query: true },
+  read_file: { path: true },
+  read_screen: {},
+  read_clipboard: {},
+  read_page: { url: false },
+  write_notepad: { content: true, filename: false },
+  write_file: { path: true, content: true, overwrite: false, openInVscode: false },
+  scaffold_project: { projectName: true, files: true },
+  open_in_vscode: { path: false },
+  deliverable: { kind: true, filename: true, content: true },
+  web_search: { query: true, limit: false },
+  pick_best: { items: true, criterion: true },
+  generate: { instruction: true, input: false },
+  run_macro: { macroId: true },
+};
+const AGENT_FORBIDDEN_TOOLS = new Set(['shell', 'exec', 'execute', 'run_command', 'run_shell', 'terminal', 'bash', 'cmd', 'powershell', 'eval', 'write_system']);
+const AGENT_PLANNER_PROMPT = [
+  'You are PIXO, an online desktop agent. Turn the user request into one JSON plan.',
+  'Return ONLY JSON: {"say":"short reply","do":[{"tool":"...",...args}]}.',
+  'Rules:',
+  '- Use only the listed tools. Never invent tools or shell commands.',
+  '- "do" is an ordered list. Use [] for a plain answer.',
+  '- Copy filenames, URLs, names, numbers, and constraints exactly. Keep all requested items.',
+  '- Follow-ups use state refs: {{state.lastAnswer}}, {{state.lastCreatedFile}}, {{state.lastFileContent}}, {{state.lastUrl}}, {{state.lastNote}}, {{step0.text}}, {{step0.items}}, {{step0.path}}, {{last.text}}, {{last.url}}.',
+  '- When text is needed (song, plan, code, summary, reply), write complete content directly in the step. Use generate only when the source text is known only at run time (screen, clipboard, file, webpage).',
+  '- Never guess screen/page content: read it first, then reference it.',
+  '- Do not ask the user questions in the plan. PIXO asks permission before sensitive or destructive steps.',
+  '- If the request is a question or chat, return a direct answer with "do": [].',
+  'Tools:',
+  'open_app{app}',
+  'open_url{url}',
+  'open_path{path}',
+  'find_file{query}',
+  'read_file{path}',
+  'read_screen{}',
+  'read_clipboard{}',
+  'read_page{url?}',
+  'write_notepad{filename?,content}',
+  'write_file{path,content,overwrite?,openInVscode?}',
+  'scaffold_project{projectName,files:[{path,content}]}',
+  'open_in_vscode{path?}',
+  'deliverable{kind(csv|slides|doc|md),filename,content}',
+  'web_search{query,limit?}',
+  'pick_best{items,criterion}',
+  'generate{instruction,input?}',
+  'run_macro{macroId(git_status|toggle_dark_mode|toggle_mute|kill_port_3000|empty_trash)}',
+  'Examples:',
+  'Open VS Code and create a React component called Header -> {"say":"Opening VS Code and creating Header.","do":[{"tool":"open_app","app":"vscode"},{"tool":"write_file","path":"Header.jsx","content":"..."}]}',
+  'Write a song about rain and save it in Notepad -> {"say":"Writing the song and saving it in Notepad.","do":[{"tool":"write_notepad","filename":"rain_song","content":"..."}]}',
+  'Make an exam study plan for next week and save it -> {"say":"Creating your study plan.","do":[{"tool":"deliverable","kind":"md","filename":"exam_study_plan","content":"..."}]}',
+  'Find free alternatives to Notion and open the best result -> {"say":"Searching for free alternatives.","do":[{"tool":"web_search","query":"free alternatives to Notion"},{"tool":"pick_best","items":"{{step0.items}}","criterion":"best free alternative to Notion"},{"tool":"open_url","url":"{{last.url}}"}]}',
+  'Summarise this webpage and save the important points -> {"say":"Reading the page.","do":[{"tool":"read_screen"},{"tool":"generate","instruction":"Summarise the important points as short bullets","input":"{{step0.text}}"},{"tool":"write_notepad","filename":"webpage_summary","content":"{{last.text}}"}]}',
+  'If "repair" is present, fix every listed error and return the complete corrected plan.',
+].join('\n');
+const AGENT_PLANNER_SCHEMA = {
+  type: 'object',
+  properties: {
+    say: { type: 'string' },
+    do: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          tool: { type: 'string', enum: Object.keys(AGENT_TOOL_ARGS) },
+          app: { type: 'string' }, url: { type: 'string' }, path: { type: 'string' },
+          query: { type: 'string' }, filename: { type: 'string' }, content: { type: 'string' },
+          projectName: { type: 'string' }, criterion: { type: 'string' },
+          instruction: { type: 'string' }, input: { type: 'string' }, items: { type: 'string' },
+          kind: { type: 'string', enum: ['csv', 'slides', 'doc', 'md'] },
+          macroId: { type: 'string', enum: ['git_status', 'toggle_dark_mode', 'toggle_mute', 'kill_port_3000', 'empty_trash'] },
+          limit: { type: 'number' }, overwrite: { type: 'boolean' }, openInVscode: { type: 'boolean' },
+          files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] } },
+        },
+        required: ['tool'],
+      },
+    },
+  },
+  required: ['say'],
+};
+
+function normalizeAndValidateAgentPlan(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Plan is not a JSON object');
+  const reply = typeof raw.say === 'string' ? raw.say : typeof raw.reply === 'string' ? raw.reply : '';
+  const rawSteps = Array.isArray(raw.do) ? raw.do : Array.isArray(raw.steps) ? raw.steps : [];
+  if (rawSteps.length > 10) throw new Error('Too many steps');
+  const steps = rawSteps.map((step, index) => {
+    if (!step || typeof step !== 'object' || Array.isArray(step)) throw new Error(`steps[${index}] is not an object`);
+    let src = step;
+    if (step.args && typeof step.args === 'object' && !Array.isArray(step.args)) {
+      const { args, ...rest } = step;
+      src = { ...rest, ...args };
+    }
+    const tool = String(src.tool || '').trim();
+    if (AGENT_FORBIDDEN_TOOLS.has(tool)) throw new Error(`Forbidden tool: ${tool}`);
+    const spec = AGENT_TOOL_ARGS[tool];
+    if (!spec) throw new Error(`Unknown tool: ${tool || '(empty)'}`);
+    const clean = { tool };
+    for (const key of Object.keys(src)) {
+      if (key === 'tool') continue;
+      if (!(key in spec)) throw new Error(`Unknown arg ${key} for ${tool}`);
+      clean[key] = src[key];
+    }
+    for (const [arg, required] of Object.entries(spec)) {
+      if (required && (clean[arg] === undefined || clean[arg] === null || clean[arg] === '')) {
+        throw new Error(`Missing arg ${arg} for ${tool}`);
+      }
+    }
+    return clean;
+  });
+  return { type: steps.length > 0 ? 'actions' : 'answer', reply: String(reply).slice(0, 500), steps };
+}
+
+function compactAgentPrepared(prepared) {
+  const src = prepared && typeof prepared === 'object' ? prepared : {};
+  const out = { v: 1, input: String(src.input || '').slice(0, 4000), now: String(src.now || '').slice(0, 32) };
+  if (Array.isArray(src.anchors)) out.anchors = src.anchors.slice(0, 24);
+  if (Array.isArray(src.constraints)) out.constraints = src.constraints.slice(0, 8);
+  if (Array.isArray(src.history)) out.history = src.history.slice(-6);
+  if (Array.isArray(src.memory)) out.memory = src.memory.slice(0, 5);
+  if (src.state && typeof src.state === 'object') {
+    const st = {};
+    for (const k of ['lastCreatedFile', 'lastUrl', 'lastNote', 'lastTask', 'lastAnswer', 'lastFileContent']) {
+      if (typeof src.state[k] === 'string' && src.state[k]) st[k] = src.state[k].slice(0, k === 'lastFileContent' ? 4000 : 2000);
+    }
+    if (Array.isArray(src.state.createdFiles)) st.createdFiles = src.state.createdFiles.slice(-5);
+    if (Array.isArray(src.state.openedUrls)) st.openedUrls = src.state.openedUrls.slice(-5);
+    if (Object.keys(st).length) out.state = st;
+  }
+  return out;
+}
+
+async function callAgentProvider({ provider, apiKey, model, systemPrompt, userPrompt, responseSchema, maxTokens, temperature }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    let res;
+    if (provider === 'gemini') {
+      const gen = { responseMimeType: 'application/json', maxOutputTokens: maxTokens, temperature };
+      if (responseSchema) gen.responseSchema = responseSchema;
+      res = await fetch(`${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: gen,
+        }),
+        signal: controller.signal,
+      });
+    } else {
+      const url = provider === 'groq' ? GROQ_API_URL : OPENROUTER_API_URL;
+      res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          ...(provider === 'openrouter' ? { 'X-Title': 'PIXO Agent' } : {}),
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }],
+          response_format: { type: 'json_object' },
+          temperature,
+          max_tokens: maxTokens,
+        }),
+        signal: controller.signal,
+      });
+    }
+    if (!res.ok) {
+      const err = new Error(`${provider} request failed (${res.status})`);
+      err.status = res.status;
+      err.code = res.status === 429 ? 'rate_limited' : res.status === 401 || res.status === 403 ? 'auth' : 'upstream';
+      throw err;
+    }
+    const data = await res.json();
+    let text = '';
+    let inTok = 0;
+    let outTok = 0;
+    let totalTok = 0;
+    if (provider === 'gemini') {
+      const parts = data?.candidates?.[0]?.content?.parts;
+      text = Array.isArray(parts) ? parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('').trim() : '';
+      inTok = Number(data?.usageMetadata?.promptTokenCount) || 0;
+      outTok = Number(data?.usageMetadata?.candidatesTokenCount) || 0;
+      totalTok = Number(data?.usageMetadata?.totalTokenCount) || 0;
+    } else {
+      text = String(data?.choices?.[0]?.message?.content || '').trim();
+      inTok = Number(data?.usage?.prompt_tokens) || 0;
+      outTok = Number(data?.usage?.completion_tokens) || 0;
+      totalTok = Number(data?.usage?.total_tokens) || 0;
+    }
+    if (!text) {
+      const err = new Error(`${provider} returned an empty response`);
+      err.code = 'invalid_response';
+      throw err;
+    }
+    const estimatedIn = Math.max(1, Math.ceil((systemPrompt.length + userPrompt.length) / 4));
+    const estimatedOut = Math.max(1, Math.ceil(text.length / 4));
+    const actual = inTok > 0 || outTok > 0;
+    const usage = {
+      inputTokens: inTok > 0 ? inTok : estimatedIn,
+      outputTokens: outTok > 0 ? outTok : estimatedOut,
+      totalTokens: totalTok > 0 ? totalTok : (inTok > 0 ? inTok : estimatedIn) + (outTok > 0 ? outTok : estimatedOut),
+      estimated: !(inTok > 0 && outTok > 0),
+    };
+    return { text, usage, provider, model };
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error(`${provider} timed out`);
+      timeoutErr.code = 'timeout';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runAgentChain({ systemPrompt, userPrompt, responseSchema, maxTokens, temperature, env, byok, decode }) {
+  const chain = [];
+  const seen = new Set();
+  if (byok && byok.apiKey && ['gemini', 'groq', 'openrouter'].includes(byok.provider)) {
+    chain.push({ provider: byok.provider, apiKey: byok.apiKey, model: String(env?.[`PIXO_${byok.provider.toUpperCase()}_MODEL`] || (byok.provider === 'gemini' ? MODEL_QUICK : byok.provider === 'groq' ? 'llama-3.3-70b-versatile' : MODEL_OPENROUTER_FREE)) });
+    seen.add(byok.provider);
+  }
+  const serverModels = {
+    gemini: String(env?.PIXO_GEMINI_MODEL || env?.GEMINI_MODEL || MODEL_QUICK),
+    groq: String(env?.PIXO_GROQ_MODEL || env?.GROQ_MODEL || 'llama-3.3-70b-versatile'),
+    openrouter: String(env?.PIXO_OPENROUTER_MODEL || env?.OPENROUTER_MODEL || MODEL_OPENROUTER_FREE),
+  };
+  const serverKeys = {
+    gemini: String(env?.GEMINI_API_KEY || '').trim(),
+    groq: String(env?.GROQ_API_KEY || '').trim(),
+    openrouter: String(env?.OPENROUTER_API_KEY || '').trim(),
+  };
+  for (const p of ['gemini', 'groq', 'openrouter']) {
+    if (seen.has(p) || !serverKeys[p]) continue;
+    chain.push({ provider: p, apiKey: serverKeys[p], model: serverModels[p] });
+  }
+  if (chain.length === 0) {
+    return { ok: false, status: 503, error: 'Online AI is not configured. Set GEMINI_API_KEY (or GROQ_API_KEY / OPENROUTER_API_KEY).', code: 'not_configured', attempts: [] };
+  }
+  const attempts = [];
+  for (const c of chain) {
+    try {
+      const res = await callAgentProvider({ provider: c.provider, apiKey: c.apiKey, model: c.model, systemPrompt, userPrompt, responseSchema, maxTokens, temperature });
+      let parsed;
+      try {
+        parsed = decode(res.text);
+      } catch (decodeErr) {
+        attempts.push({ provider: c.provider, model: c.model, ok: false, code: 'invalid_response', error: String(decodeErr?.message || 'Invalid response').slice(0, 160) });
+        continue;
+      }
+      attempts.push({ provider: c.provider, model: c.model, ok: true });
+      return { ok: true, parsed, provider: res.provider, model: res.model, usage: res.usage, attempts };
+    } catch (err) {
+      attempts.push({ provider: c.provider, model: c.model, ok: false, status: err?.status, code: err?.code || 'provider_error', error: String(err?.message || 'provider failed').slice(0, 160) });
+    }
+  }
+  const allRate = attempts.length > 0 && attempts.every((a) => a.code === 'rate_limited' || a.status === 429);
+  return {
+    ok: false,
+    status: allRate ? 429 : 502,
+    code: allRate ? 'rate_limited' : 'providers_failed',
+    error: allRate ? 'All online AI providers are rate-limited right now. Try again in a moment.' : 'Online AI providers could not complete that request right now.',
+    attempts,
+  };
+}
+
+function readWorkerByok(request) {
+  const key = String(request.headers.get('x-byok-key') || '').trim().slice(0, 256);
+  const provider = String(request.headers.get('x-byok-provider') || '').trim().toLowerCase();
+  if (key.length < 16 || !['gemini', 'groq', 'openrouter'].includes(provider)) return null;
+  return { provider, apiKey: key };
+}
+
+async function handleAgentEndpoint(request, env, body, corsHeaders, kind) {
+  const byok = readWorkerByok(request);
+  if (kind === 'plan') {
+    const reqObj = body?.request;
+    if (!reqObj || typeof reqObj !== 'object' || !String(reqObj.input || '').trim()) {
+      return jsonResponse({ error: 'Missing prepared request.', code: 'bad_request' }, 400, corsHeaders);
+    }
+    const payload = { request: compactAgentPrepared(reqObj) };
+    if (body?.repair && typeof body.repair === 'object') payload.repair = body.repair;
+    const result = await runAgentChain({
+      systemPrompt: AGENT_PLANNER_PROMPT,
+      userPrompt: JSON.stringify(payload),
+      responseSchema: AGENT_PLANNER_SCHEMA,
+      maxTokens: 1600,
+      temperature: 0.2,
+      env,
+      byok,
+      decode: (text) => normalizeAndValidateAgentPlan(parseJsonSafe(text)),
+    });
+    if (!result.ok) {
+      return jsonResponse({ error: result.error, code: result.code, attempts: result.attempts }, result.status || 502, corsHeaders);
+    }
+    return jsonResponse({
+      type: result.parsed.type,
+      reply: result.parsed.reply,
+      steps: result.parsed.steps,
+      provider: result.provider,
+      model: result.model,
+      usage: result.usage,
+      attempts: result.attempts,
+    }, 200, corsHeaders);
+  }
+  if (kind === 'select') {
+    const criterion = String(body?.criterion || '').trim().slice(0, 300);
+    const items = Array.isArray(body?.items) ? body.items.filter((i) => i && i.url).slice(0, 8) : [];
+    if (!criterion || items.length === 0) {
+      return jsonResponse({ error: 'Provide a criterion and at least one result.', code: 'bad_request' }, 400, corsHeaders);
+    }
+    const prompt = JSON.stringify({ goal: criterion, results: items.map((it, i) => ({ i, title: String(it.title || '').slice(0, 140), url: String(it.url).slice(0, 400), snippet: String(it.snippet || '').slice(0, 220) })) });
+    const result = await runAgentChain({
+      systemPrompt: 'Pick the single best search result for the goal. Return ONLY JSON: {"index":<0-based index>,"reason":"short reason"}.',
+      userPrompt: prompt,
+      responseSchema: { type: 'object', properties: { index: { type: 'integer' }, reason: { type: 'string' } }, required: ['index', 'reason'] },
+      maxTokens: 100,
+      temperature: 0,
+      env,
+      byok,
+      decode: (text) => {
+        const raw = parseJsonSafe(text);
+        const index = Number(raw?.index);
+        if (!Number.isInteger(index) || index < 0 || index >= items.length) throw new Error('Selected index is out of range');
+        return { index, reason: typeof raw?.reason === 'string' ? raw.reason.slice(0, 160) : '' };
+      },
+    });
+    if (!result.ok) {
+      return jsonResponse({ error: result.error, code: result.code, attempts: result.attempts }, result.status || 502, corsHeaders);
+    }
+    const chosen = items[result.parsed.index];
+    return jsonResponse({
+      index: result.parsed.index,
+      reason: result.parsed.reason,
+      url: chosen.url,
+      title: String(chosen.title || ''),
+      provider: result.provider,
+      model: result.model,
+      usage: result.usage,
+      attempts: result.attempts,
+    }, 200, corsHeaders);
+  }
+  // generate
+  const instruction = String(body?.instruction || '').trim().slice(0, 600);
+  if (!instruction) return jsonResponse({ error: 'Missing instruction.', code: 'bad_request' }, 400, corsHeaders);
+  const input = typeof body?.input === 'string' ? body.input.slice(0, 12000) : JSON.stringify(body?.input ?? '').slice(0, 12000);
+  const result = await runAgentChain({
+    systemPrompt: 'You are PIXO. Complete the instruction using the provided input. Return ONLY JSON: {"text":"complete result"}. Follow the instruction exactly. Keep all important details. Output clean plain text.',
+    userPrompt: JSON.stringify({ instruction, input }),
+    responseSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+    maxTokens: 1400,
+    temperature: 0.3,
+    env,
+    byok,
+    decode: (text) => {
+      const raw = parseJsonSafe(text);
+      const out = typeof raw?.text === 'string' ? raw.text : '';
+      if (!out.trim()) throw new Error('Model returned empty text');
+      return { text: out.slice(0, 60000) };
+    },
+  });
+  if (!result.ok) {
+    return jsonResponse({ error: result.error, code: result.code, attempts: result.attempts }, result.status || 502, corsHeaders);
+  }
+  return jsonResponse({ text: result.parsed.text, provider: result.provider, model: result.model, usage: result.usage, attempts: result.attempts }, 200, corsHeaders);
+}
+
+async function handleWebSearchEndpoint(request, env, body, corsHeaders) {
+  const query = String(body?.query || '').trim().slice(0, 300);
+  if (!query) return jsonResponse({ ok: false, error: 'Missing search query.', items: [] }, 400, corsHeaders);
+  const limit = Math.max(1, Math.min(8, Number(body?.limit) || 5));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 PIXO/1.0' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return jsonResponse({ ok: false, error: `Search failed (${res.status}).`, items: [] }, 502, corsHeaders);
+    const html = await res.text();
+    const items = [];
+    const seen = new Set();
+    const re = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    for (const m of html.matchAll(re)) {
+      let href = String(m[1] || '').replace(/&amp;/g, '&');
+      if (href.startsWith('//')) href = `https:${href}`;
+      const uddg = href.match(/[?&]uddg=([^&]+)/i);
+      if (uddg) { try { href = decodeURIComponent(uddg[1]); } catch {} }
+      let url = '';
+      try {
+        const parsed = new URL(href);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') url = parsed.toString();
+      } catch {}
+      if (!url || seen.has(url)) continue;
+      const title = String(m[2] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+      if (!title) continue;
+      const after = html.slice(m.index + m[0].length, m.index + m[0].length + 2500);
+      const sm = after.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|td|span)>/i);
+      const snippet = sm ? String(sm[1]).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 280) : '';
+      items.push({ title, url, snippet });
+      seen.add(url);
+      if (items.length >= limit) break;
+    }
+    if (items.length === 0) return jsonResponse({ ok: false, error: 'No search results found.', items: [] }, 200, corsHeaders);
+    return jsonResponse({ ok: true, items }, 200, corsHeaders);
+  } catch {
+    return jsonResponse({ ok: false, error: 'Search service is unavailable right now.', items: [] }, 502, corsHeaders);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function handleAiRoute(request, env, body, corsHeaders) {
   const prompt = String(body?.prompt || '').trim().slice(0, 1000);
   const context = String(body?.context || '').trim().slice(0, 3500);
@@ -1289,6 +1715,18 @@ export default {
       return handleStudentVerifyOtp(request, env, body, corsHeaders);
     }
 
+    if (url.pathname === '/api/agent/plan') {
+      return handleAgentEndpoint(request, env, body, corsHeaders, 'plan');
+    }
+    if (url.pathname === '/api/agent/select') {
+      return handleAgentEndpoint(request, env, body, corsHeaders, 'select');
+    }
+    if (url.pathname === '/api/agent/generate') {
+      return handleAgentEndpoint(request, env, body, corsHeaders, 'generate');
+    }
+    if (url.pathname === '/api/pet/web-search') {
+      return handleWebSearchEndpoint(request, env, body, corsHeaders);
+    }
     if (url.pathname === '/ai/plan') {
       return handleAiPlan(request, env, body, corsHeaders);
     }
