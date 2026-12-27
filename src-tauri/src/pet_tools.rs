@@ -191,7 +191,9 @@ fn collect_clean_candidates(root_dir: &Path) -> Vec<(PathBuf, String, &'static s
         if matches!(ext.to_lowercase().as_str(), "lnk" | "desktop" | "url") {
             continue;
         }
-        items.push((path, name.to_string(), category_for_ext(ext)));
+        let name_owned = name.to_string();
+        let category = category_for_ext(ext);
+        items.push((path, name_owned, category));
     }
     items
 }

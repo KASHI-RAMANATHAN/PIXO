@@ -1263,9 +1263,6 @@ pub fn open_url_or_app(target: String) -> Result<String, String> {
 
 #[cfg(target_os = "windows")]
 fn run_cmd_start(target: &str) -> Result<String, String> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-
     let mut cmd = Command::new("cmd");
     cmd.args(["/C", "start", "", target]);
     cmd.spawn()
@@ -2022,16 +2019,11 @@ pub fn start_agent_listener(app: tauri::AppHandle) {
                     }).unwrap_or("/\r").trim_end_matches('\r').to_string();
                     
                     // Parse headers
-                    let mut content_length = 0usize;
                     let mut headers_end = 0;
                     for (i, line) in lines.iter().enumerate().skip(1) {
                         if line.trim().is_empty() {
                             headers_end = i;
                             break;
-                        }
-                        let lower = line.to_lowercase();
-                        if lower.starts_with("content-length:") {
-                            content_length = lower["content-length:".len()..].trim().parse().unwrap_or(0);
                         }
                     }
                     
