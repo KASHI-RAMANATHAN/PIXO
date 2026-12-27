@@ -1599,7 +1599,7 @@ pub fn read_active_screen() -> Result<String, String> {
 // === NEW MODULE 11: Coding Agent HTTP Listener (Phase 1) ===
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::OnceLock;
 
 static AGENT_STATE: AtomicU64 = AtomicU64::new(0);
@@ -4283,20 +4283,22 @@ process.stdout.write(JSON.stringify({ status: 'ready', port: 47621 }) + '\n');
         };
 
         // Idempotent start: if a MCP loop is already recorded, return its URL.
-        if MCP_RUNNING.load(Ordering::SeqCst) {
-            return mcp_server_url()
+        if super::MCP_RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+            return super::mcp_server_url()
                 .ok_or_else(|| "MCP server state lost".to_string());
         }
 
         // Take the server slot so a second start does not spawn a second loop.
         {
-            let mut slot = MCP_SERVER_LOCK.lock().map_err(|e| e.to_string())?;
+            let mut slot = super::MCP_SERVER_LOCK.lock().map_err(|e| e.to_string())?;
             if slot.is_some() {
-                return mcp_server_url()
+                return super::mcp_server_url()
                     .ok_or_else(|| "MCP server already running".to_string());
             }
             let child = {
-                let mut cmd = std::process::Command::new(std::env::current_exe().to_string_lossy().into_owned());
+                let exe_path = std::env::current_exe()
+                    .map_err(|e| format!("Could not locate current executable: {}", e))?;
+                let mut cmd = std::process::Command::new(exe_path);
                 cmd.arg("--pixo-mcp");
                 cmd.arg(port.to_string());
                 cmd.stdin(Stdio::piped());
